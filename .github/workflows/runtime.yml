@@ -1,0 +1,29 @@
+name: Verify Windows EasyTier runtime
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/runtime.yml','scripts/Build-Runtime.ps1']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile EasyTier without FakeTCP
+        run: ./scripts/Build-Runtime.ps1
+      - name: Test standalone runtime
+        run: |
+          if (Test-Path vendor/Packet.dll) { throw 'Unexpected dependency' }
+          ./vendor/easytier-core.exe --version
+          if ($LASTEXITCODE) {throw 'Core failed'}
+          ./vendor/easytier-cli.exe --version
+          if ($LASTEXITCODE) {throw 'CLI failed'}
+      - uses: actions/cache/save@v4
+        with:
+          path: vendor
+          key: windows-x64-standalone-v1-${{ hashFiles('scripts/Build-Runtime.ps1') }}
