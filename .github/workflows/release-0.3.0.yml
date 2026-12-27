@@ -1,0 +1,55 @@
+name: Publish LocalPlay 0.3.0
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-0.3.0.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      SOURCE_REV: 23d1338ee5adeff96f53c58d555230bf7732d87e
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_REV }}
+          persist-credentials: false
+      - name: Build and test on Windows
+        shell: pwsh
+        run: |
+          ./build.ps1
+          if (!(Test-Path 'target/release/LocalPlay.exe')) { throw 'Missing executable' }
+      - name: Package clean Windows and source archives
+        shell: pwsh
+        run: |
+          New-Item -Type Directory dist | Out-Null
+          Copy-Item target/release/LocalPlay.exe dist/
+          Copy-Item -Recurse licenses dist/
+          Get-Content -Raw -Encoding UTF8 README.md | Set-Content -Encoding utf8BOM dist/使用说明.txt
+          Compress-Archive -Path dist/* -DestinationPath LocalPlay-0.3.0-Windows-x64.zip
+          git archive --format=zip --output=LocalPlay-0.3.0-source.zip HEAD
+          if ($LASTEXITCODE) { throw 'Source packaging failed' }
+          Get-FileHash LocalPlay-*.zip | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Set-Content SHA256SUMS.txt -Encoding ascii
+      - name: Publish release with assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = @'
+          **Windows 10/11 用户请下载 LocalPlay-0.3.0-Windows-x64.zip**，完整解压后双击 LocalPlay.exe。内置 EasyTier 2.7.2，无需单独安装。
+
+          - 快捷联机可随机开房，自定义模式可保存节点、网络名、密码和虚拟 IP。
+          - 房主可导出朋友包。朋友完整解压，双击 LocalPlay-Join.exe 即可请求连接。朋友包包含网络密码，请勿公开上传。
+          - 支持饥荒联机版、星露谷物语、泰拉瑞亚、方舟生存飞升的启动辅助和通用 IPv4 直连。
+
+          程序未签名。创建虚拟网卡需要 Windows 管理员权限。游戏菜单自动操作尚未完成双机实测，可关闭。
+          '@
+          gh release create v0.3.0 LocalPlay-0.3.0-Windows-x64.zip LocalPlay-0.3.0-source.zip SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --target $env:SOURCE_REV --title "LocalPlay v0.3.0" --notes $notes
+          if ($LASTEXITCODE) { throw 'Release creation failed' }
+          gh release view v0.3.0 --repo $env:GITHUB_REPOSITORY --json url,assets,isDraft
