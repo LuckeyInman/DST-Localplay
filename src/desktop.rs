@@ -1,0 +1,577 @@
+use super::*;
+use std::{
+    ffi::OsStr,
+    mem::*,
+    os::windows::{ffi::OsStrExt, process::CommandExt},
+    path::PathBuf,
+    process::{Command, Stdio},
+    ptr::*,
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    Security::Cryptography::*,
+    System::{DataExchange::*, LibraryLoader::*, Memory::*, Threading::*},
+    UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+};
+fn w(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain(Some(0)).collect()
+}
+fn rand() -> u128 {
+    let mut b = [0; 16];
+    assert_eq!(
+        unsafe {
+            BCryptGenRandom(
+                null_mut(),
+                b.as_mut_ptr(),
+                16,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        },
+        0
+    );
+    u128::from_le_bytes(b)
+}
+const STATUS: u32 = WM_APP + 99;
+const HIDE: u32 = 0x08000000;
+struct Temp(PathBuf);
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+fn command(dir: &Temp, name: &str) -> Command {
+    let mut c = Command::new(dir.0.join(name));
+    c.current_dir(&dir.0)
+        .creation_flags(HIDE)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::null());
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().to_ascii_uppercase().starts_with("ET_") {
+            c.env_remove(k);
+        }
+    }
+    c
+}
+// Only the networking process needs elevation. Exit when the owning window goes away.
+unsafe fn worker(h: HWND, pid: u32, r: Room, slot: u16) -> std::io::Result<()> {
+    let mut owner = 0;
+    GetWindowThreadProcessId(h, &mut owner);
+    if owner != pid || pid == 0 || !(1..4095).contains(&slot) {
+        return Ok(());
+    }
+    let parent = OpenProcess(0x100000, 0, pid);
+    if parent.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut buf = [0; 260];
+    if SHGetFolderPathW(
+        null_mut(),
+        CSIDL_PROGRAM_FILES as i32,
+        null_mut(),
+        0,
+        buf.as_mut_ptr(),
+    ) != 0
+    {
+        return Err(std::io::Error::other("folder"));
+    }
+    let root = String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap()]);
+    let path = PathBuf::from(root).join(format!("LocalPlay-{:032x}", rand()));
+    std::fs::create_dir(&path)?;
+    let dir = Temp(path);
+    std::fs::write(
+        dir.0.join("easytier-core.exe"),
+        include_bytes!("../vendor/easytier-core.exe"),
+    )?;
+    std::fs::write(
+        dir.0.join("easytier-cli.exe"),
+        include_bytes!("../vendor/easytier-cli.exe"),
+    )?;
+    std::fs::write(
+        dir.0.join("wintun.dll"),
+        include_bytes!("../vendor/wintun.dll"),
+    )?;
+    let rpc = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .to_string();
+    let addr = r.ip(slot);
+    let network = format!("lp-{}", r.id);
+    let mut core = command(&dir, "easytier-core.exe")
+        .env("ET_NETWORK_SECRET", &r.key)
+        .args([
+            "--bind-device",
+            "false",
+            "--network-name",
+            &network,
+            "--hostname",
+            if slot == 1 { "Host" } else { "Player" },
+            "-i",
+            &format!("{addr}/20"),
+            "--manual-routes",
+            &format!("{}/20", r.ip(0)),
+            "--relay-network-whitelist",
+            &network,
+            "-l",
+            &format!("{}", 20000 + rand() % 20000),
+            "-r",
+            &rpc,
+            "-p",
+            &format!("tcp://{}", r.node),
+        ])
+        .spawn()?;
+    let mut count = 0;
+    while WaitForSingleObject(parent, 1500) == WAIT_TIMEOUT
+        && IsWindow(h) != 0
+        && matches!(core.try_wait(), Ok(None))
+    {
+        count += 1;
+        let mut state = 0;
+        if std::net::UdpSocket::bind((addr.as_str(), 0)).is_ok() {
+            state = 1;
+            if let Ok(mut cli) = command(&dir, "easytier-cli.exe")
+                .args(["-p", &rpc, "peer"])
+                .stdout(Stdio::piped())
+                .spawn()
+            {
+                if WaitForSingleObject(std::os::windows::io::AsRawHandle::as_raw_handle(&cli), 2500)
+                    != WAIT_OBJECT_0
+                {
+                    let _ = cli.kill();
+                }
+                if let Ok(out) = cli.wait_with_output() {
+                    if r.peer(&String::from_utf8_lossy(&out.stdout), slot) {
+                        count = 0;
+                        state = 2
+                    }
+                }
+            }
+        }
+        PostMessageW(h, STATUS, state, count);
+    }
+    let _ = core.kill();
+    let _ = core.wait();
+    CloseHandle(parent);
+    Ok(())
+}
+unsafe fn copy(h: HWND, s: &str) -> bool {
+    let v = w(s);
+    if OpenClipboard(h) == 0 {
+        return false;
+    }
+    let m = GlobalAlloc(GMEM_MOVEABLE, v.len() * 2);
+    let mut ok = false;
+    if !m.is_null() {
+        let p = GlobalLock(m) as *mut u16;
+        if !p.is_null() {
+            copy_nonoverlapping(v.as_ptr(), p, v.len());
+            GlobalUnlock(m);
+            ok = EmptyClipboard() != 0 && !SetClipboardData(13, m).is_null();
+        }
+        if !ok {
+            GlobalFree(m);
+        }
+    }
+    CloseClipboard();
+    ok
+}
+unsafe fn set(h: HWND, id: i32, s: &str) {
+    SetWindowTextW(GetDlgItem(h, id), w(s).as_ptr());
+}
+unsafe fn get(h: HWND, id: i32) -> String {
+    let mut v = [0; 512];
+    let n = GetWindowTextW(GetDlgItem(h, id), v.as_mut_ptr(), 512);
+    String::from_utf16_lossy(&v[..n as usize])
+}
+unsafe fn msg(h: HWND, s: &str) {
+    MessageBoxW(
+        h,
+        w(s).as_ptr(),
+        w("LocalPlay").as_ptr(),
+        MB_ICONINFORMATION,
+    );
+}
+struct Session {
+    room: Room,
+    host: bool,
+    started: bool,
+}
+unsafe fn start(h: HWND, host: bool) -> Option<Session> {
+    let (r, slot) = if host {
+        let g = SendMessageW(GetDlgItem(h, 10), CB_GETCURSEL, 0, 0) as usize;
+        let node = get(h, 12);
+        let node = node.trim().trim_start_matches("tcp://");
+        let port = get(h, 11);
+        let code = format!(
+            "LP1|{g}|{}|{node}|{:016x}|{:032x}",
+            port.trim(),
+            rand() as u64,
+            rand()
+        );
+        let Some(r) = Room::parse(&code) else {
+            msg(
+                h,
+                "请检查游戏端口和节点地址。节点格式为 域名:端口，星露谷使用 24642。",
+            );
+            return None;
+        };
+        (r, 1)
+    } else {
+        if get(h, 13).trim().is_empty() {
+            SendMessageW(GetDlgItem(h, 13), WM_PASTE, 0, 0);
+        }
+        let Some(r) = Room::parse(&get(h, 13)) else {
+            msg(h, "请粘贴房主发来的完整 LP1 邀请码。");
+            return None;
+        };
+        if r.node != DEFAULT_NODE
+            && MessageBoxW(
+                h,
+                w(format!(
+                    "房主指定了共享节点 {}。确认信任房主和该节点并连接？",
+                    r.node
+                ))
+                .as_ptr(),
+                w("自定义节点").as_ptr(),
+                MB_YESNO | MB_DEFBUTTON2,
+            ) != IDYES
+        {
+            return None;
+        }
+        (r, 2 + (rand() % 4093) as u16)
+    };
+    let exe = std::env::current_exe().ok()?;
+    let params = format!(
+        "worker {} {} {} {}",
+        h as usize,
+        std::process::id(),
+        slot,
+        r.code()
+    );
+    if ShellExecuteW(
+        h,
+        w("runas").as_ptr(),
+        w(exe).as_ptr(),
+        w(params).as_ptr(),
+        null(),
+        SW_HIDE,
+    ) as usize
+        <= 32
+    {
+        msg(h, "未能启动 EasyTier。创建虚拟网卡需要允许管理员请求。");
+        return None;
+    }
+    for id in [10, 11, 12, 13, 20, 21] {
+        EnableWindow(GetDlgItem(h, id), 0);
+    }
+    SendMessageW(GetDlgItem(h, 10), CB_SETCURSEL, r.game, 0);
+    set(h, 11, &r.port.to_string());
+    set(h, 12, &r.node);
+    set(h, 13, &r.code());
+    set(h, 30, "正在启动 EasyTier 虚拟网卡…");
+    set(
+        h,
+        31,
+        &format!(
+            "{}   ·   房主 {}   ·   端口 {}\r\n{}",
+            GAMES[r.game].0,
+            r.ip(1),
+            r.port,
+            if host {
+                GAMES[r.game].3
+            } else {
+                GAMES[r.game].4
+            }
+        ),
+    );
+    set(
+        h,
+        22,
+        if host {
+            "复制邀请码"
+        } else {
+            "复制入服内容"
+        },
+    );
+    set(h, 32, &r.paste());
+    Some(Session {
+        room: r,
+        host,
+        started: false,
+    })
+}
+unsafe fn launch(h: HWND, s: &Session) {
+    let id = GAMES[s.room.game].2;
+    if id != 0
+        && ShellExecuteW(
+            h,
+            w("open").as_ptr(),
+            w(format!("steam://rungameid/{id}")).as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        ) as usize
+            <= 32
+    {
+        msg(h, "无法唤起 Steam，请手动启动游戏。")
+    }
+}
+unsafe fn put(h: HWND, s: &Session) {
+    let value = if s.host {
+        s.room.code()
+    } else {
+        s.room.paste()
+    };
+    set(
+        h,
+        33,
+        if !copy(h, &value) {
+            "剪贴板正忙，请重试复制。"
+        } else if s.host {
+            "邀请码已复制，私发给朋友。"
+        } else {
+            "入服内容已复制，请在游戏里粘贴。"
+        },
+    );
+}
+unsafe extern "system" fn proc(h: HWND, m: u32, a: usize, b: isize) -> isize {
+    match m {
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        WM_COMMAND => {
+            PostMessageW(h, WM_APP + 1, a, b);
+            0
+        }
+        WM_CTLCOLORSTATIC => {
+            SetTextColor(a as _, 0x49321c);
+            SetBkColor(a as _, 0xffffff);
+            GetStockObject(WHITE_BRUSH) as _
+        }
+        _ => DefWindowProcW(h, m, a, b),
+    }
+}
+unsafe fn ui() {
+    let inst = GetModuleHandleW(null());
+    let class = w("LocalPlayWindow");
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(proc),
+        hInstance: inst,
+        lpszClassName: class.as_ptr(),
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        hbrBackground: GetStockObject(WHITE_BRUSH) as _,
+        ..zeroed()
+    };
+    RegisterClassW(&wc);
+    let h = CreateWindowExW(
+        0,
+        class.as_ptr(),
+        w("LocalPlay    /    EasyTier   ·   0.1").as_ptr(),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        600,
+        580,
+        null_mut(),
+        null_mut(),
+        inst,
+        null(),
+    );
+    if h.is_null() {
+        return;
+    }
+    let font = |size: i32, weight| {
+        CreateFontW(
+            -size,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            w("Microsoft YaHei UI").as_ptr(),
+        )
+    };
+    let regular = font(15, 400);
+    let title = font(23, 700);
+    let bold = font(16, 700);
+    let add = |id, kind: &str, label: &str, x, y, width, height, flags: u32, f| {
+        let style = WS_CHILD | WS_VISIBLE | flags | if kind == "STATIC" { 0 } else { WS_TABSTOP };
+        let ctl = CreateWindowExW(
+            if kind == "EDIT" { WS_EX_CLIENTEDGE } else { 0 },
+            w(kind).as_ptr(),
+            w(label).as_ptr(),
+            style,
+            x,
+            y,
+            width,
+            height,
+            h,
+            id as _,
+            inst,
+            null(),
+        );
+        SendMessageW(ctl, WM_SETFONT, f as _, 1);
+        ctl
+    };
+    let label =
+        |id, s: &str, x, y, width, height, f| add(id, "STATIC", s, x, y, width, height, 0, f);
+    let button = |id, s: &str, x, y, width| add(id, "BUTTON", s, x, y, width, 36, 0, regular);
+    let edit = |id, s: &str, x, y, width| {
+        add(
+            id,
+            "EDIT",
+            s,
+            x,
+            y,
+            width,
+            30,
+            ES_AUTOHSCROLL as u32,
+            regular,
+        )
+    };
+    label(1, "LocalPlay   /   和朋友一起玩", 24, 16, 540, 36, title);
+    label(
+        2,
+        "仅与信任的朋友组网。游戏期间保持窗口打开，退出即断开。",
+        24,
+        56,
+        540,
+        24,
+        regular,
+    );
+    label(3, "加入朋友的房间", 24, 96, 520, 24, bold);
+    edit(13, "", 24, 128, 365);
+    button(21, "加入并启动游戏", 399, 125, 156);
+    label(4, "创建房间", 24, 186, 180, 25, bold);
+    label(5, "游戏端口", 245, 186, 95, 25, regular);
+    label(6, "EasyTier 共享节点（TCP）", 344, 186, 220, 25, regular);
+    let combo = add(
+        10,
+        "COMBOBOX",
+        "",
+        24,
+        217,
+        209,
+        220,
+        CBS_DROPDOWNLIST as _,
+        regular,
+    );
+    for g in &GAMES {
+        SendMessageW(combo, CB_ADDSTRING, 0, w(g.0).as_ptr() as _);
+    }
+    SendMessageW(combo, CB_SETCURSEL, 0, 0);
+    edit(11, "10999", 245, 216, 88);
+    edit(12, DEFAULT_NODE, 344, 216, 211);
+    button(20, "创建房间并复制邀请码", 24, 259, 531);
+    label(
+        30,
+        "等待操作   ·   复制邀请码后点击加入，游戏与端口自动填好。",
+        24,
+        319,
+        540,
+        48,
+        bold,
+    );
+    label(31,"首次组网时，Windows 会请求管理员权限。\r\n房主仍需在游戏中开服。工具不会修改存档或防火墙。",24,368,538,52,regular);
+    let result = edit(32, "", 24, 423, 531);
+    SendMessageW(result, 0x00CF, 1, 0);
+    button(22, "复制", 24, 466, 145);
+    button(23, "启动游戏", 180, 466, 130);
+    button(24, "退出并断开", 410, 466, 145);
+    for id in [22, 23] {
+        EnableWindow(GetDlgItem(h, id), 0);
+    }
+    label(33, "", 24, 509, 533, 24, regular);
+    ShowWindow(h, SW_SHOWNORMAL);
+    SetFocus(GetDlgItem(h, 13));
+    SendMessageW(GetDlgItem(h, 13), 0x00c5, 256, 0);
+    let mut m: MSG = zeroed();
+    let mut session: Option<Session> = None;
+    while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+        if m.hwnd == h && m.message == WM_APP + 1 {
+            let id = m.wParam & 65535;
+            match id {
+                10 if (m.wParam >> 16) == CBN_SELCHANGE as usize && session.is_none() => {
+                    let idx = SendMessageW(combo, CB_GETCURSEL, 0, 0) as usize;
+                    if let Some(game) = GAMES.get(idx) {
+                        set(h, 11, &game.1.to_string());
+                    }
+                }
+                20 | 21 if session.is_none() => {
+                    session = start(h, id == 20);
+                }
+                22 | 23 => {
+                    if let Some(s) = session.as_ref() {
+                        if id == 22 {
+                            put(h, s)
+                        } else {
+                            launch(h, s)
+                        }
+                    }
+                }
+                24 => {
+                    DestroyWindow(h);
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if m.hwnd == h && m.message == STATUS {
+            if let Some(s) = session.as_mut() {
+                let ready = m.wParam == 2 || m.wParam == 1 && s.host;
+                let text = match m.wParam {
+                    3 => "网络进程已停止。请退出后重试，并检查网卡权限或安全软件。",
+                    0 if m.lParam > 12 => "网卡未就绪，请退出后重试，检查是否有 VPN 地址冲突。",
+                    0 => "正在启动虚拟网卡…",
+                    2 if s.host => "已发现队友   ·   请在游戏中开放房间",
+                    2 => "已发现房主   ·   请按下方提示进入游戏",
+                    _ if m.lParam > 25 => {
+                        "仍在等待对方。若双方均在线，请检查共享节点或换节点重开。"
+                    }
+                    _ if s.host => "网卡已启动   ·   等待朋友加入",
+                    _ => "网卡已启动   ·   正在寻找房主…",
+                };
+                set(h, 30, text);
+                if ready && !s.started {
+                    s.started = true;
+                    put(h, s);
+                    launch(h, s);
+                }
+                for id in [22, 23] {
+                    EnableWindow(GetDlgItem(h, id), (m.wParam == 1 || m.wParam == 2) as i32);
+                }
+            }
+            continue;
+        }
+        if IsDialogMessageW(h, &m) == 0 {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+}
+pub fn run() {
+    unsafe {
+        let a: Vec<_> = std::env::args().collect();
+        if a.len() == 1 {
+            ui()
+        } else if a.len() == 6 && a[1] == "worker" {
+            if let (Ok(hwnd), Ok(pid), Ok(slot), Some(room)) = (
+                a[2].parse::<usize>(),
+                a[3].parse(),
+                a[4].parse(),
+                Room::parse(&a[5]),
+            ) {
+                let _ = worker(hwnd as HWND, pid, room, slot);
+                PostMessageW(hwnd as HWND, STATUS, 3, 0);
+            }
+        }
+    }
+}
