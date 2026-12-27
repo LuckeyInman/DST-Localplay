@@ -11,7 +11,7 @@ const HOME: &[i32] = &[10, 14, 15, 16, 17, 18, 19, 20, 47];
 const SETTINGS: &[i32] = &[
     11, 12, 41, 42, 43, 44, 45, 46, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
 ];
-const LIVE: &[i32] = &[30, 31, 32, 34, 22, 23, 24, 27, 28, 35, 37];
+const LIVE: &[i32] = &[30, 31, 32, 34, 22, 23, 24, 27, 28, 35, 37, 38];
 const PICK: &[i32] = &[60, 61, 62, 63, 64, 65, 66];
 const COMMAND: u32 = WM_APP + 6;
 const W: i32 = 480;
@@ -371,6 +371,7 @@ unsafe fn draw(h: HWND, d: &DRAWITEMSTRUCT) {
         56 | 65 => text(dc, &s, 0, 0, width, ht, 21, INK, true, false),
         30 => text(dc, &s, 0, 0, width, ht, 23, INK, true, true),
         31 => text(dc, &s, 0, 0, width, ht, 14, MUTED, false, true),
+        38 => text(dc, &s, 0, 0, width, ht, 15, INK, true, true),
         32 => text(dc, &s, 0, 0, width, ht, 15, BLUE, true, true),
         35 => {
             panel(dc, 0, 0, width, ht, ht, PALE, PALE);
@@ -379,7 +380,7 @@ unsafe fn draw(h: HWND, d: &DRAWITEMSTRUCT) {
                 panel(dc, x - 6, y - 6, 13, 13, 13, BLUE, BLUE)
             }
         }
-        24 | 27 | 37 | 57 | 66 => text(
+        24 | 27 | 37 | 57 | 66 | 71 => text(
             dc,
             &s,
             0,
@@ -577,9 +578,9 @@ impl Model {
                     h,
                     19,
                     if self.custom {
-                        "沿用已保存的网络，朋友包可重复使用。"
+                        "沿用已保存的网络，朋友版 EXE可重复使用。"
                     } else {
-                        "把导出的 ZIP 私发给朋友，解压后双击即可加入。"
+                        "只需私发导出的 EXE，朋友无需输入账号。"
                     },
                 );
                 set(h, 2, "未连接");
@@ -635,16 +636,17 @@ impl Model {
                 SetFocus(GetDlgItem(h, 12));
             }
             View::Host | View::Guest => {
-                for id in [30, 31, 32, 34, 35, 22, 23, 24] {
+                for id in [30, 31, 32, 34, 35, 22, 23, 24, 38] {
                     show(id);
                 }
                 let host = page == View::Host;
                 if self.game == 4 {
                     ShowWindow(GetDlgItem(h, 23), SW_HIDE);
+                    MoveWindow(GetDlgItem(h, 22), 28, 331, 424, 46, 1);
                 }
 
                 if host {
-                    set(h, 22, "导出朋友包");
+                    set(h, 22, "导出朋友版 EXE");
                     set(h, 23, "启动游戏");
                     if self.custom {
                         show(44);
@@ -652,6 +654,16 @@ impl Model {
                         MoveWindow(GetDlgItem(h, 44), 260, 395, 180, 23, 1);
                     }
                 } else {
+                    set(
+                        h,
+                        22,
+                        if self.game == 4 {
+                            "复制房主 IP"
+                        } else {
+                            "加入游戏"
+                        },
+                    );
+                    EnableWindow(GetDlgItem(h, 22), 0);
                     if self.game != 4 {
                         show(28);
                         show(27);
@@ -741,6 +753,40 @@ impl Model {
     }
     unsafe fn action(&mut self, h: HWND, id: i32) {
         match (self.view, id) {
+            (_, 71) => {
+                let text=concat!(
+                    "LocalPlay 0.5   ·   EasyTier 2.7.2 (LGPL v3)\r\n",
+                    "https://github.com/EasyTier/EasyTier/archive/refs/tags/v2.7.2.tar.gz\r\n",
+                    "Build options: https://github.com/LuckeyInman/DST-Localplay/blob/v0.5.0/scripts/Build-Runtime.ps1\r\n\r\n",
+                    include_str!("../licenses/EasyTier-LGPL.txt"),"\n",
+                    include_str!("../licenses/GPL-3.txt"),"\n",
+                    include_str!("../licenses/Wintun.txt"),"\n",
+                    include_str!("../licenses/windows-sys-MIT.txt"));
+                let view = CreateWindowExW(
+                    WS_EX_APPWINDOW,
+                    w("EDIT").as_ptr(),
+                    null(),
+                    WS_OVERLAPPEDWINDOW
+                        | WS_VSCROLL
+                        | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    660,
+                    540,
+                    h,
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                );
+                if !view.is_null() {
+                    SendMessageW(view, WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as _, 0);
+                    SetWindowTextW(
+                        view,
+                        w(text.replace("\r\n", "\n").replace('\n', "\r\n")).as_ptr(),
+                    );
+                    ShowWindow(view, SW_SHOW);
+                }
+            }
             (View::Home, 10) => self.show(h, View::Pick),
             (View::Pick, 60..=66) => {
                 if id <= 64 && self.game != (id - 60) as usize {
@@ -810,11 +856,22 @@ impl Model {
                 }
             }
             (View::Guest, 22) => {
+                if let Some(s) = self.session.as_mut() {
+                    if !s.ready {
+                        return;
+                    }
+                    put(h, s);
+                    if s.room.game != 4 {
+                        launch(h, s);
+                    }
+                }
+            }
+            (View::Guest, 23) => {
                 if let Some(s) = &self.session {
                     put(h, s)
                 }
             }
-            (_, 23) => {
+            (View::Host, 23) => {
                 if let Some(s) = &mut self.session {
                     launch(h, s)
                 }
@@ -865,9 +922,27 @@ impl Model {
                 },
             );
         }
-        if !s.started && (status == 2 || status == 1 && s.host) {
+        if !s.host {
+            let ready = status == 2;
+            if s.ready != ready {
+                s.ready = ready;
+                EnableWindow(GetDlgItem(h, 22), ready as i32);
+                if ready {
+                    set(
+                        h,
+                        34,
+                        if s.room.game == 4 {
+                            "请在游戏中手动输入房主地址。"
+                        } else {
+                            "网络已连接，点击「加入游戏」启动游戏。"
+                        },
+                    );
+                } else {
+                    set(h, 34, "等待房主上线后再加入。");
+                }
+            }
+        } else if !s.started && matches!(status, 1 | 2) {
             s.started = true;
-            put(h, s);
             launch(h, s);
         }
     }
@@ -925,7 +1000,7 @@ pub(super) unsafe fn ui() {
     let h = CreateWindowExW(
         0,
         class.as_ptr(),
-        w("LocalPlay   ·   0.4").as_ptr(),
+        w("LocalPlay   ·   0.5").as_ptr(),
         style,
         ((GetSystemMetrics(SM_CXSCREEN) - ww) / 2).max(0),
         ((GetSystemMetrics(SM_CYSCREEN) - wh) / 2).max(0),
@@ -971,6 +1046,8 @@ pub(super) unsafe fn ui() {
             BS_OWNERDRAW as u32 | WS_TABSTOP,
         )
     };
+    button(71, "许可", 285, 25, 66, 30);
+    ShowWindow(GetDlgItem(h, 71), SW_SHOW);
     label(1, "LocalPlay", 28, 18, 212, 42);
     label(2, "未连接", 363, 25, 89, 29);
     label(33, "", 12, 481, 456, 30);
@@ -989,7 +1066,7 @@ pub(super) unsafe fn ui() {
     button(17, "自定义网络", 246, 249, 206, 72);
     button(18, "", 28, 335, 424, 48);
     button(20, "开房并启动游戏", 28, 405, 237, 48);
-    button(47, "导出朋友包", 277, 405, 175, 48);
+    button(47, "导出朋友版 EXE", 277, 405, 175, 48);
     label(19, "", 10, 459, 460, 25);
     label(56, "", 28, 86, 300, 30);
     button(57, "恢复默认节点", 333, 86, 119, 29);
@@ -1031,13 +1108,14 @@ pub(super) unsafe fn ui() {
     label(59, "", 10, 490, 460, 22);
     button(45, "保存设置", 28, 444, 264, 42);
     button(46, "取消", 304, 444, 148, 42);
-    label(35, "", 204, 101, 72, 72);
-    label(30, "", 18, 184, 444, 39);
-    label(32, "", 12, 226, 456, 30);
+    label(35, "", 204, 88, 72, 72);
+    label(30, "", 18, 162, 444, 36);
+    label(32, "", 12, 198, 456, 29);
+    label(38, "", 12, 226, 456, 27);
     label(31, "", 8, 263, 464, 30);
     label(34, "", 10, 292, 460, 28);
     button(22, "复制入服内容", 28, 331, 229, 46);
-    button(23, "启动游戏", 269, 331, 183, 46);
+    button(23, "复制入服内容", 269, 331, 183, 46);
     add(
         28,
         "自动打开连接入口",
@@ -1098,7 +1176,7 @@ pub(super) unsafe fn ui() {
                     GetCursorPos(&mut pt);
                     let win = WindowFromPoint(pt);
                     let hot = if GetParent(win) == h
-                        && matches!(GetDlgCtrlID(win),10|16..=18|20|22..=24|27|45..=47|57|60..=64|66)
+                        && matches!(GetDlgCtrlID(win),10|16..=18|20|22..=24|27|45..=47|57|60..=64|66|71)
                     {
                         win
                     } else {

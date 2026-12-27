@@ -54,6 +54,38 @@ fn command(dir: &Temp, name: &str) -> Command {
     }
     c
 }
+fn extract_runtime(dir: &Temp) -> std::io::Result<()> {
+    std::fs::write(
+        dir.0.join("easytier-core.exe"),
+        include_bytes!("../vendor/easytier-core.exe"),
+    )?;
+    std::fs::write(
+        dir.0.join("easytier-cli.exe"),
+        include_bytes!("../vendor/easytier-cli.exe"),
+    )?;
+    std::fs::write(
+        dir.0.join("wintun.dll"),
+        include_bytes!("../vendor/wintun.dll"),
+    )?;
+
+    Ok(())
+}
+fn check_runtime() -> std::io::Result<()> {
+    let path = std::env::temp_dir().join(format!("LocalPlay-test-{:032x}", rand()));
+    std::fs::create_dir(&path)?;
+    let dir = Temp(path);
+    extract_runtime(&dir)?;
+    for name in ["easytier-core.exe", "easytier-cli.exe"] {
+        let output = command(&dir, name)
+            .arg("--version")
+            .stdout(Stdio::piped())
+            .output()?;
+        if !output.status.success() || !String::from_utf8_lossy(&output.stdout).contains("2.7.2") {
+            return Err(std::io::Error::other("EasyTier runtime check failed"));
+        }
+    }
+    Ok(())
+}
 // Only the networking process needs elevation. Exit when the owning window goes away.
 unsafe fn worker(h: HWND, pid: u32, r: Room, slot: u16) -> std::io::Result<()> {
     let mut owner = 0;
@@ -80,18 +112,7 @@ unsafe fn worker(h: HWND, pid: u32, r: Room, slot: u16) -> std::io::Result<()> {
     let path = PathBuf::from(root).join(format!("LocalPlay-{:032x}", rand()));
     std::fs::create_dir(&path)?;
     let dir = Temp(path);
-    std::fs::write(
-        dir.0.join("easytier-core.exe"),
-        include_bytes!("../vendor/easytier-core.exe"),
-    )?;
-    std::fs::write(
-        dir.0.join("easytier-cli.exe"),
-        include_bytes!("../vendor/easytier-cli.exe"),
-    )?;
-    std::fs::write(
-        dir.0.join("wintun.dll"),
-        include_bytes!("../vendor/wintun.dll"),
-    )?;
+    extract_runtime(&dir)?;
     let rpc = std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .to_string();
@@ -269,17 +290,31 @@ fn save_profile(r: &Room) -> std::io::Result<()> {
 unsafe fn export(h: HWND, r: &Room) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::UI::Controls::Dialogs::*;
+    let mut profile = r.clone();
+    if r.fixed.guest.is_some() || IsWindowVisible(GetDlgItem(h, 44)) != 0 {
+        profile = Room::custom(
+            r.game,
+            r.port,
+            &r.node,
+            &r.id,
+            &r.key,
+            &r.ip(1),
+            get(h, 44).trim(),
+        )
+        .map_err(std::io::Error::other)?;
+    }
+    let r = &profile;
     let mut file = [0u16; 1024];
     let suffix = r
         .fixed
         .guest
         .map(|addr| format!("-{addr}"))
         .unwrap_or_default();
-    let name = w(format!("LocalPlay-{}-Join{suffix}.zip", GAMES[r.game].0));
+    let name = w(format!("LocalPlay-{}-Join{suffix}.exe", GAMES[r.game].0));
     file[..name.len()].copy_from_slice(&name);
-    let filter = w("ZIP (*.zip)\0*.zip\0");
-    let ext = w("zip");
-    let title = w("保存朋友包 · 内含网络密码，仅私发给信任的朋友");
+    let filter = w("LocalPlay (*.exe)\0*.exe\0");
+    let ext = w("exe");
+    let title = w("导出朋友版 EXE · 内含网络密码，仅私发给信任的朋友");
     let mut dlg = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: h,
@@ -299,34 +334,17 @@ unsafe fn export(h: HWND, r: &Room) -> std::io::Result<()> {
     ));
     if !path
         .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
     {
-        return Err(std::io::Error::other("请使用 .zip 后缀"));
+        return Err(std::io::Error::other("请使用 .exe 后缀"));
     }
-    let exe = std::fs::read(std::env::current_exe()?)?;
-    let mut out = std::io::Cursor::new(Vec::new());
-    write_pack(&mut out, &exe, r)?;
-    std::fs::write(path, out.into_inner())?;
-    set(h, 33, "已导出，请私发 ZIP 给信任的朋友。");
+    portable::write_guest(&path, r)?;
+    set(h, 33, "已导出朋友版 EXE，仅私发给信任的朋友。");
     Ok(())
 }
-fn bundled() -> Result<Option<Room>, &'static str> {
-    let exe = std::env::current_exe().map_err(|_| "无法确定程序路径。")?;
-    if !exe
-        .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case("LocalPlay-Join.exe"))
-    {
-        return Ok(None);
-    }
-    let path = exe.with_file_name("room.lp");
-    let err = "请完整解压朋友包，保持 room.lp 与程序在同一个文件夹。";
-    if std::fs::metadata(&path).map_err(|_| err)?.len() > 1200 {
-        return Err(err);
-    }
-    Room::parse(&std::fs::read_to_string(path).map_err(|_| err)?)
-        .map(Some)
-        .ok_or("朋友包配置无效，请让房主重新导出。")
-}
+#[path = "portable.rs"]
+mod portable;
+use portable::bundled;
 #[cfg(test)]
 #[test]
 fn dpapi_roundtrip() {
@@ -340,6 +358,7 @@ struct Session {
     room: Room,
     host: bool,
     started: bool,
+    ready: bool,
     guide: Option<std::process::Child>,
 }
 unsafe fn start(h: HWND, host: bool, r: Room) -> Option<Session> {
@@ -382,7 +401,7 @@ unsafe fn start(h: HWND, host: bool, r: Room) -> Option<Session> {
     set(
         h,
         32,
-        &format!("{}    ·    {}:{}", GAMES[r.game].0, r.ip(1), r.port),
+        &format!("{}    ·    房主 {}:{}", GAMES[r.game].0, r.ip(1), r.port),
     );
     set(
         h,
@@ -390,13 +409,15 @@ unsafe fn start(h: HWND, host: bool, r: Room) -> Option<Session> {
         if host {
             "保持窗口开启，退出后断开连接。"
         } else {
-            "找到房主后将自动启动游戏。"
+            "找到房主后点击「加入游戏」。"
         },
     );
+    set(h, 38, &format!("我的虚拟 IP    {}", r.ip(slot)));
     Some(Session {
         room: r,
         host,
         started: false,
+        ready: false,
         guide: None,
     })
 }
@@ -484,6 +505,26 @@ mod window;
 pub fn run() {
     unsafe {
         let a: Vec<_> = std::env::args().collect();
+        if a.len() == 2 && a[1] == "--check-export" {
+            std::process::exit(if portable::check_export().is_ok() {
+                0
+            } else {
+                1
+            });
+        }
+        if a.len() == 2 && a[1] == "--check-embedded" {
+            std::process::exit(
+                if bundled().ok().flatten() == Some(portable::example()) && check_runtime().is_ok()
+                {
+                    0
+                } else {
+                    1
+                },
+            );
+        }
+        if a.len() == 2 && a[1] == "--check-runtime" {
+            std::process::exit(if check_runtime().is_ok() { 0 } else { 1 });
+        }
         if a.len() == 1 {
             window::ui()
         } else if a.len() == 6 && a[1] == "worker" {

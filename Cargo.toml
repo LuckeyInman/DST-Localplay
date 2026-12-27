@@ -1,6 +1,6 @@
 [package]
 name = "LocalPlay"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 
 [target.'cfg(windows)'.dependencies]
@@ -10,5 +10,3 @@ windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging","Wi
 strip = true
 opt-level = "s"
 
-[dependencies]
-zip = {version="0.6.6", default-features=false}

@@ -1,10 +1,5 @@
 use super::*;
-use std::{
-    io::{self, Seek, Write},
-    net::Ipv4Addr,
-};
-use zip::{write::FileOptions, ZipWriter};
-
+use std::net::Ipv4Addr;
 pub(crate) fn hex(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -126,27 +121,10 @@ impl Room {
                     .map_or(true, |a| self.ip(slot) == a.to_string()))
     }
 }
-// The portable file is a credential. Only the local saved profile uses DPAPI.
-pub(crate) fn write_pack<W: Write + Seek>(target: W, exe: &[u8], room: &Room) -> io::Result<()> {
-    let mut archive = ZipWriter::new(target);
-    let opts = FileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    for (name,content) in [
-        ("LocalPlay-Join.exe",exe),
-        ("room.lp",room.serialize().as_bytes()),
-        ("使用说明.txt","\u{feff}先完整解压，双击 LocalPlay-Join.exe，允许 Windows 网卡权限。不要单独移动程序或删除 room.lp。请保持窗口开启。仅使用可信房主的包，请勿转发，配置含网络密码。\r\n程序会使用 Windows OCR 识别前台游戏菜单，可以点击停止辅助。游戏中仍可能需要粘贴地址或命令。\r\nEasyTier 2.7.2 (LGPL v3) 对应源代码 https://github.com/EasyTier/EasyTier/archive/refs/tags/v2.7.2.tar.gz\r\n".as_bytes()),
-        ("licenses/EasyTier-LGPL.txt",include_bytes!("../licenses/EasyTier-LGPL.txt")),
-        ("licenses/GPL-3.txt",include_bytes!("../licenses/GPL-3.txt")),
-        ("licenses/Wintun.txt",include_bytes!("../licenses/Wintun.txt")),
-        ("licenses/windows-sys-MIT.txt",include_bytes!("../licenses/windows-sys-MIT.txt")),
-        ("licenses/Rust-MIT.txt", include_bytes!("../licenses/Rust-MIT.txt")),
-    ]{archive.start_file(name,opts)?;archive.write_all(content)?;}
-    archive.finish()?;
-    Ok(())
-}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Cursor, Read};
+
     fn fixed(guest: &str) -> Result<Room, &'static str> {
         Room::custom(
             0,
@@ -193,19 +171,5 @@ mod tests {
         }
         assert!(r.peer("| 10.42.1.77/24 | host |", 2));
         assert!(!r.peer("| 10.42.2.5/24 | client |", 1));
-    }
-    #[test]
-    fn portable() {
-        let mut out = Cursor::new(Vec::new());
-        let r = fixed("").unwrap();
-        write_pack(&mut out, b"test exe", &r).unwrap();
-        let mut a = zip::ZipArchive::new(out).unwrap();
-        let mut code = String::new();
-        a.by_name("room.lp")
-            .unwrap()
-            .read_to_string(&mut code)
-            .unwrap();
-        assert_eq!(Room::parse(&code), Some(r));
-        assert_eq!(a.by_name("LocalPlay-Join.exe").unwrap().size(), 8);
     }
 }
