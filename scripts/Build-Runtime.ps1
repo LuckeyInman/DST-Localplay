@@ -13,6 +13,20 @@ if ((Get-FileHash $zip).Hash -ne '776951962e23085ebba0b55414a79a308c869d21b0139f
     throw 'Unexpected EasyTier source archive'
 }
 Expand-Archive -LiteralPath $zip -DestinationPath $work -Force
+# Some transitive build scripts run before EasyTier's own protoc detection.
+$proto = Join-Path $work 'protoc-29.3-win64.zip'
+if (!(Test-Path $proto)) {
+    Invoke-WebRequest 'https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-win64.zip' -OutFile $proto
+}
+if ((Get-FileHash $proto).Hash -ne '57ea59e9f551ad8d71ffaa9b5cfbe0ca1f4e720972a1db7ec2d12ab44bff9383') {
+    throw 'Unexpected protoc archive'
+}
+Expand-Archive -LiteralPath $proto -DestinationPath "$work/protoc" -Force
+$env:PROTOC = (Resolve-Path "$work/protoc/bin/protoc.exe").Path
+$env:PROTOC_INCLUDE = (Resolve-Path "$work/protoc/include").Path
+$env:PATH = "$(Split-Path $env:PROTOC);$env:PATH"
+& $env:PROTOC --version
+if ($LASTEXITCODE) {throw 'protoc startup failed'}
 Push-Location (Join-Path $work 'EasyTier-2.7.2')
 try {
     $features = 'cli,wireguard,websocket,smoltcp,tun,socks5,kcp,quic,magic-dns,zstd,lzo,upnp,icmp-proxy,management,endpoint-discovery,extended-services,linux-netlink,tcp-hole-punch'
