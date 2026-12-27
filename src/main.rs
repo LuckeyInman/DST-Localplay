@@ -1,4 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+mod profile;
+use profile::*;
 #[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
@@ -56,6 +58,7 @@ struct Room {
     node: String,
     id: String,
     key: String,
+    fixed: Option<Fixed>,
 }
 fn store_node(file: &std::path::Path, node: &str) -> std::io::Result<()> {
     if !valid_node(node) {
@@ -95,6 +98,9 @@ fn valid_node(s: &str) -> bool {
 }
 impl Room {
     fn parse(s: &str) -> Option<Self> {
+        if s.trim().starts_with("LP2|") {
+            return Self::parse_custom(s.trim());
+        }
         let f: Vec<_> = s.trim().split('|').collect();
         if f.len() != 6
             || f[0] != "LP1"
@@ -118,6 +124,7 @@ impl Room {
             node: f[3].into(),
             id: f[4].into(),
             key: f[5].into(),
+            fixed: None,
         })
     }
     fn steam(&self, host: bool) -> Option<String> {
@@ -135,12 +142,33 @@ impl Room {
         Some(format!("steam://rungameid/{id}"))
     }
     fn code(&self) -> String {
+        if let Some(f) = &self.fixed {
+            return format!(
+                "LP2|{}|{}|{}|{}|{}|{}|{}",
+                self.game,
+                self.port,
+                self.node,
+                hex(self.id.as_bytes()),
+                hex(self.key.as_bytes()),
+                f.home,
+                f.guest.map(|x| x.to_string()).unwrap_or_default()
+            );
+        }
         format!(
             "LP1|{}|{}|{}|{}|{}",
             self.game, self.port, self.node, self.id, self.key
         )
     }
     fn ip(&self, slot: u16) -> String {
+        if let Some(f) = &self.fixed {
+            let mut ip = f.home.octets();
+            ip[3] = match slot {
+                0 => 0,
+                1 => ip[3],
+                _ => (slot - 1) as u8,
+            };
+            return std::net::Ipv4Addr::from(ip).to_string();
+        }
         let num = u16::from_str_radix(&self.id[..4], 16).unwrap();
         format!(
             "10.{}.{}.{}",
@@ -166,8 +194,9 @@ impl Room {
                     return ip == self.ip(1);
                 }
                 ip.parse::<std::net::Ipv4Addr>().is_ok_and(|a| {
-                    (u32::from(a) >> 12)
-                        == (u32::from(self.ip(1).parse::<std::net::Ipv4Addr>().unwrap()) >> 12)
+                    (u32::from(a) >> (32 - self.prefix()))
+                        == (u32::from(self.ip(1).parse::<std::net::Ipv4Addr>().unwrap())
+                            >> (32 - self.prefix()))
                 }) && ip != self.ip(1)
             })
     }

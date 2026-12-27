@@ -58,7 +58,7 @@ fn command(dir: &Temp, name: &str) -> Command {
 unsafe fn worker(h: HWND, pid: u32, r: Room, slot: u16) -> std::io::Result<()> {
     let mut owner = 0;
     GetWindowThreadProcessId(h, &mut owner);
-    if owner != pid || pid == 0 || !(1..4095).contains(&slot) {
+    if owner != pid || pid == 0 || !r.valid_slot(slot) {
         return Ok(());
     }
     let parent = OpenProcess(0x100000, 0, pid);
@@ -96,7 +96,7 @@ unsafe fn worker(h: HWND, pid: u32, r: Room, slot: u16) -> std::io::Result<()> {
         .local_addr()?
         .to_string();
     let addr = r.ip(slot);
-    let network = format!("lp-{}", r.id);
+    let network = r.network();
     let mut core = command(&dir, "easytier-core.exe")
         .env("ET_NETWORK_SECRET", &r.key)
         .args([
@@ -107,9 +107,9 @@ unsafe fn worker(h: HWND, pid: u32, r: Room, slot: u16) -> std::io::Result<()> {
             "--hostname",
             if slot == 1 { "Host" } else { "Player" },
             "-i",
-            &format!("{addr}/20"),
+            &format!("{addr}/{}", r.prefix()),
             "--manual-routes",
-            &format!("{}/20", r.ip(0)),
+            &format!("{}/{}", r.ip(0), r.prefix()),
             "--relay-network-whitelist",
             &network,
             "-l",
@@ -211,14 +211,190 @@ fn saved_node() -> String {
         .filter(|v| valid_node(v))
         .unwrap_or_else(|| DEFAULT_NODE.into())
 }
+fn protect(input: &[u8], encrypt: bool) -> std::io::Result<Vec<u8>> {
+    if input.is_empty() || input.len() > 16000 {
+        return Err(std::io::Error::other("配置长度错误"));
+    }
+    unsafe {
+        let src = CRYPT_INTEGER_BLOB {
+            cbData: input.len() as u32,
+            pbData: input.as_ptr() as _,
+        };
+        let mut out: CRYPT_INTEGER_BLOB = zeroed();
+        let ok = if encrypt {
+            CryptProtectData(
+                &src,
+                null(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        } else {
+            CryptUnprotectData(
+                &src,
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        LocalFree(out.pbData as _);
+        Ok(bytes)
+    }
+}
+fn unseal(blob: &[u8]) -> Option<Room> {
+    let data = protect(blob, false).ok()?;
+    Room::parse(std::str::from_utf8(&data).ok()?)
+}
+fn save_profile(r: &Room) -> std::io::Result<()> {
+    let path = pref()?.with_file_name("custom.dat");
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let data = protect(r.code().as_bytes(), true)?;
+    let tmp = path.with_extension(format!("{:032x}.tmp", rand()));
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(tmp, path)
+}
+unsafe fn fields(h: HWND) -> Option<Room> {
+    let g = SendMessageW(GetDlgItem(h, 10), CB_GETCURSEL, 0, 0) as usize;
+    let Ok(port) = get(h, 11).trim().parse::<u16>() else {
+        msg(h, "请输入正确端口。");
+        return None;
+    };
+    match Room::custom(
+        g,
+        port,
+        get(h, 12).trim(),
+        get(h, 41).trim(),
+        &get(h, 42),
+        get(h, 43).trim(),
+        get(h, 44).trim(),
+    ) {
+        Ok(r) => Some(r),
+        Err(e) => {
+            msg(h, e);
+            None
+        }
+    }
+}
+unsafe fn restore(h: HWND, r: &Room) {
+    SendMessageW(GetDlgItem(h, 10), CB_SETCURSEL, r.game, 0);
+    set(h, 11, &r.port.to_string());
+    set(h, 12, &r.node);
+    if let Some(f) = &r.fixed {
+        set(h, 41, &r.id);
+        set(h, 42, &r.key);
+        set(h, 43, &f.home.to_string());
+        set(h, 44, &f.guest.map(|g| g.to_string()).unwrap_or_default());
+    }
+}
+unsafe fn export(h: HWND, r: &Room) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    let mut current = r.clone();
+    if let Some(f) = &r.fixed {
+        current = Room::custom(
+            r.game,
+            r.port,
+            &r.node,
+            &r.id,
+            &r.key,
+            &f.home.to_string(),
+            get(h, 44).trim(),
+        )
+        .map_err(std::io::Error::other)?;
+    }
+    let r = &current;
+    let mut file = [0u16; 1024];
+    let suffix = r
+        .fixed
+        .as_ref()
+        .and_then(|f| f.guest)
+        .map(|addr| format!("-{addr}"))
+        .unwrap_or_default();
+    let name = w(format!("LocalPlay-{}-Join{suffix}.zip", GAMES[r.game].0));
+    file[..name.len()].copy_from_slice(&name);
+    let filter = w("ZIP (*.zip)\0*.zip\0");
+    let ext = w("zip");
+    let title = w("保存朋友包 · 内含网络密码，仅私发给信任的朋友");
+    let mut dlg = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: h,
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: file.as_mut_ptr(),
+        nMaxFile: file.len() as u32,
+        lpstrDefExt: ext.as_ptr(),
+        lpstrTitle: title.as_ptr(),
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..zeroed()
+    };
+    if GetSaveFileNameW(&mut dlg) == 0 {
+        return Ok(());
+    }
+    let path = PathBuf::from(std::ffi::OsString::from_wide(
+        &file[..file.iter().position(|c| *c == 0).unwrap()],
+    ));
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    {
+        return Err(std::io::Error::other("请使用 .zip 后缀"));
+    }
+    let exe = std::fs::read(std::env::current_exe()?)?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    write_pack(&mut out, &exe, r)?;
+    std::fs::write(path, out.into_inner())?;
+    set(
+        h,
+        33,
+        "朋友包已导出，请私发 ZIP，让朋友解压后双击 LocalPlay-Join.exe。",
+    );
+    Ok(())
+}
+fn bundled() -> Result<Option<Room>, &'static str> {
+    let exe = std::env::current_exe().map_err(|_| "无法确定程序路径。")?;
+    if !exe
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("LocalPlay-Join.exe"))
+    {
+        return Ok(None);
+    }
+    let path = exe.with_file_name("room.lp");
+    let err = "请完整解压朋友包，保持 room.lp 与程序在同一个文件夹。";
+    if std::fs::metadata(&path).map_err(|_| err)?.len() > 1200 {
+        return Err(err);
+    }
+    Room::parse(&std::fs::read_to_string(path).map_err(|_| err)?)
+        .map(Some)
+        .ok_or("朋友包配置无效，请让房主重新导出。")
+}
+#[cfg(test)]
+#[test]
+fn dpapi_roundtrip() {
+    let plain = b"LocalPlay test";
+    let blob = protect(plain, true).unwrap();
+    assert_ne!(&blob, plain);
+    assert_eq!(protect(&blob, false).unwrap(), plain);
+}
+
 struct Session {
     room: Room,
     host: bool,
     started: bool,
     guide: Option<std::process::Child>,
 }
-unsafe fn start(h: HWND, host: bool) -> Option<Session> {
-    let (r, slot) = if host {
+unsafe fn start(h: HWND, host: bool, preset: Option<Room>) -> Option<Session> {
+    let (r, slot) = if let Some(r) = preset {
+        let slot = if host { 1 } else { r.guest_slot(rand()) };
+        (r, slot)
+    } else if host {
         let g = SendMessageW(GetDlgItem(h, 10), CB_GETCURSEL, 0, 0) as usize;
         let node = get(h, 12);
         let node = node.trim().trim_start_matches("tcp://");
@@ -260,15 +436,22 @@ unsafe fn start(h: HWND, host: bool) -> Option<Session> {
         {
             return None;
         }
-        (r, 2 + (rand() % 4093) as u16)
+        {
+            let slot = r.guest_slot(rand());
+            (r, slot)
+        }
     };
     let exe = std::env::current_exe().ok()?;
+    let Ok(cipher) = protect(r.code().as_bytes(), true) else {
+        msg(h, "无法使用 Windows 账户保护组网配置。");
+        return None;
+    };
     let params = format!(
         "worker {} {} {} {}",
         h as usize,
         std::process::id(),
         slot,
-        r.code()
+        hex(&cipher)
     );
     if ShellExecuteW(
         h,
@@ -283,7 +466,9 @@ unsafe fn start(h: HWND, host: bool) -> Option<Session> {
         msg(h, "未能启动 EasyTier。创建虚拟网卡需要允许管理员请求。");
         return None;
     }
-    for id in [10, 11, 12, 13, 20, 21, 25, 26, 28] {
+    for id in [
+        10, 11, 12, 13, 20, 21, 25, 26, 28, 41, 42, 43, 44, 45, 46, 48,
+    ] {
         EnableWindow(GetDlgItem(h, id), 0);
     }
     if host && save_node(&r.node).is_err() {
@@ -292,7 +477,17 @@ unsafe fn start(h: HWND, host: bool) -> Option<Session> {
     SendMessageW(GetDlgItem(h, 10), CB_SETCURSEL, r.game, 0);
     set(h, 11, &r.port.to_string());
     set(h, 12, &r.node);
-    set(h, 13, &r.code());
+    if host && r.fixed.is_none() {
+        set(h, 13, &r.code())
+    } else {
+        set(h, 13, "")
+    }
+    EnableWindow(GetDlgItem(h, 47), host as i32);
+    if host && r.fixed.is_some() {
+        EnableWindow(GetDlgItem(h, 44), 1);
+        set(h, 54, "下一份包的朋友 IP");
+    }
+    set(h, 49, &format!("本机 {} /{}", r.ip(slot), r.prefix()));
     set(h, 30, "正在启动 EasyTier 虚拟网卡…");
     set(
         h,
@@ -312,7 +507,9 @@ unsafe fn start(h: HWND, host: bool) -> Option<Session> {
     set(
         h,
         22,
-        if host {
+        if host && r.fixed.is_some() {
+            "导出朋友包"
+        } else if host {
             "复制邀请码"
         } else {
             "复制入服内容"
@@ -401,6 +598,14 @@ unsafe fn launch(h: HWND, s: &mut Session) {
     }
 }
 unsafe fn put(h: HWND, s: &Session) {
+    if s.host && s.room.fixed.is_some() {
+        set(
+            h,
+            33,
+            "自定义网络已启动，请导出朋友包。密码不会复制到剪贴板。",
+        );
+        return;
+    }
     let value = if s.host {
         s.room.code()
     } else {
@@ -451,11 +656,11 @@ unsafe fn ui() {
     let h = CreateWindowExW(
         0,
         class.as_ptr(),
-        w("LocalPlay    /    EasyTier   ·   0.2").as_ptr(),
+        w("LocalPlay    /    EasyTier   ·   0.3").as_ptr(),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        600,
+        938,
         626,
         null_mut(),
         null_mut(),
@@ -546,7 +751,7 @@ unsafe fn ui() {
     SendMessageW(auto, BM_SETCHECK, 1, 0);
     edit(13, "", 24, 128, 365);
     button(21, "连接并启动游戏", 399, 125, 156);
-    label(4, "创建房间", 24, 186, 180, 25, bold);
+    label(4, "两种模式共用 · 游戏", 24, 186, 180, 25, bold);
     label(5, "游戏端口", 245, 186, 95, 25, regular);
     label(6, "共享节点（地址及端口）", 344, 186, 220, 25, regular);
     let combo = add(
@@ -566,7 +771,7 @@ unsafe fn ui() {
     SendMessageW(combo, CB_SETCURSEL, 0, 0);
     edit(11, "10999", 245, 216, 88);
     edit(12, &saved_node(), 344, 216, 211);
-    button(20, "创建房间并复制邀请码", 24, 259, 309);
+    button(20, "快捷联机 · 随机开房", 24, 259, 309);
     button(25, "保存节点", 344, 259, 100);
     button(26, "恢复默认", 454, 259, 101);
     label(
@@ -594,17 +799,129 @@ unsafe fn ui() {
         40,
         regular,
     );
+    label(40, "自定义网络", 586, 16, 320, 36, title);
+    label(
+        50,
+        "共用左侧游戏、端口和节点，固定 /24。",
+        586,
+        56,
+        322,
+        25,
+        regular,
+    );
+    label(51, "网络名称", 586, 96, 300, 24, bold);
+    edit(41, "", 586, 128, 301);
+    label(52, "网络密码", 586, 170, 301, 23, bold);
+    let pass = add(
+        42,
+        "EDIT",
+        "",
+        586,
+        197,
+        301,
+        30,
+        (ES_PASSWORD | ES_AUTOHSCROLL) as u32,
+        regular,
+    );
+    SendMessageW(pass, 0x00c5, 256, 0);
+    SendMessageW(GetDlgItem(h, 41), 0x00c5, 128, 0);
+    label(53, "房主虚拟 IP", 586, 242, 149, 26, regular);
+    label(54, "朋友 IP（空为随机）", 742, 242, 164, 26, regular);
+    edit(43, "10.126.126.1", 586, 272, 144);
+    edit(44, "", 742, 272, 145);
+    button(45, "保存配置", 586, 317, 141);
+    button(48, "载入配置", 741, 317, 146);
+    button(46, "自定义联机 · 保存并开房", 586, 366, 301);
+    button(47, "导出朋友包 ZIP", 586, 416, 301);
+    label(
+        55,
+        "包含网络密码，仅私发给信任的人。\r\n朋友解压后双击 LocalPlay-Join.exe。",
+        586,
+        466,
+        323,
+        59,
+        regular,
+    );
+    label(
+        49,
+        "固定朋友 IP 时，每人应使用不同地址。",
+        586,
+        538,
+        322,
+        40,
+        regular,
+    );
+    let packaged = match bundled() {
+        Ok(v) => v,
+        Err(e) => {
+            msg(h, e);
+            return;
+        }
+    };
+    let load_profile = || {
+        pref()
+            .ok()
+            .and_then(|p| std::fs::read(p.with_file_name("custom.dat")).ok())
+            .and_then(|b| unseal(&b))
+    };
+    if packaged.is_none() {
+        if let Some(r) = load_profile() {
+            restore(h, &r);
+            set(h, 30, "已载入自定义网络。请点击右侧「保存并开房」。")
+        }
+    }
     SetTimer(h, 1, 600, None);
     button(24, "退出并断开", 410, 466, 145);
     for id in [22, 23] {
         EnableWindow(GetDlgItem(h, id), 0);
     }
     label(33, "", 24, 509, 533, 24, regular);
-    ShowWindow(h, SW_SHOWNORMAL);
-    SetFocus(GetDlgItem(h, 13));
-    SendMessageW(GetDlgItem(h, 13), 0x00c5, 256, 0);
     let mut m: MSG = zeroed();
     let mut session: Option<Session> = None;
+    if let Some(r) = packaged {
+        set(h, 1, &format!("LocalPlay   /   {}", GAMES[r.game].0));
+        set(
+            h,
+            2,
+            "已读取朋友包。请允许 Windows 网卡权限，游戏时保持此窗口打开。",
+        );
+        set(h, 30, "正在加入朋友的网络…");
+        set(h, 49, &format!("共享节点   {}", r.node));
+        for id in [
+            3, 4, 5, 6, 10, 11, 12, 13, 20, 21, 25, 26, 40, 41, 42, 43, 44, 45, 46, 47, 48, 50, 51,
+            52, 53, 54, 55,
+        ] {
+            ShowWindow(GetDlgItem(h, id), SW_HIDE);
+        }
+        SetWindowPos(h, null_mut(), 0, 0, 602, 463, SWP_NOMOVE | SWP_NOZORDER);
+        for (id, x, y, width, height) in [
+            (49, 24, 88, 532, 23),
+            (28, 24, 116, 528, 28),
+            (30, 24, 155, 531, 43),
+            (31, 24, 203, 535, 52),
+            (32, 24, 257, 531, 30),
+            (22, 24, 300, 145, 36),
+            (23, 179, 300, 119, 36),
+            (27, 305, 300, 98, 36),
+            (24, 410, 300, 145, 36),
+            (33, 24, 345, 538, 25),
+            (34, 24, 375, 538, 40),
+        ] {
+            MoveWindow(GetDlgItem(h, id), x, y, width, height, 1);
+        }
+        ShowWindow(h, SW_SHOWNORMAL);
+        UpdateWindow(h);
+        session = start(h, false, Some(r));
+        if session.is_none() {
+            return;
+        }
+        EnableWindow(GetDlgItem(h, 28), 1);
+        SetFocus(GetDlgItem(h, 28));
+    } else {
+        ShowWindow(h, SW_SHOWNORMAL);
+        SetFocus(GetDlgItem(h, 13));
+        SendMessageW(GetDlgItem(h, 13), 0x00c5, 256, 0);
+    }
     while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
         if m.hwnd == h && m.message == WM_APP + 1 {
             let id = m.wParam & 65535;
@@ -616,11 +933,57 @@ unsafe fn ui() {
                     }
                 }
                 20 | 21 if session.is_none() => {
-                    session = start(h, id == 20);
+                    session = start(h, id == 20, None);
+                }
+                45 | 46 if session.is_none() => {
+                    if let Some(r) = fields(h) {
+                        match save_profile(&r) {
+                            Ok(()) => {
+                                set(h, 33, "已用当前 Windows 账户加密保存自定义配置。");
+                                if id == 46 {
+                                    session = start(h, true, Some(r));
+                                }
+                            }
+                            Err(e) => msg(h, &format!("保存失败：{e}")),
+                        }
+                    }
+                }
+                48 if session.is_none() => {
+                    if let Some(r) = load_profile() {
+                        restore(h, &r);
+                        set(h, 33, "已恢复自定义配置。")
+                    } else {
+                        msg(h, "没有找到可读取的自定义配置。")
+                    }
+                }
+                28 if session.is_some()
+                    && SendMessageW(GetDlgItem(h, 28), BM_GETCHECK, 0, 0) == 0 =>
+                {
+                    if let Some(s) = session.as_mut() {
+                        s.stop();
+                        EnableWindow(GetDlgItem(h, 27), 0);
+                        set(h, 34, "自动菜单已关闭。");
+                    }
+                }
+                47 => {
+                    let room = match session.as_ref() {
+                        Some(s) if s.host => Some(s.room.clone()),
+                        Some(_) => None,
+                        None => fields(h),
+                    };
+                    if let Some(r) = room {
+                        if let Err(e) = export(h, &r) {
+                            msg(h, &format!("导出失败：{e}"))
+                        }
+                    }
                 }
                 22 | 23 => {
                     if let Some(s) = session.as_mut() {
-                        if id == 22 {
+                        if id == 22 && s.host && s.room.fixed.is_some() {
+                            if let Err(e) = export(h, &s.room) {
+                                msg(h, &format!("导出失败：{e}"))
+                            }
+                        } else if id == 22 {
                             put(h, s)
                         } else {
                             launch(h, s)
@@ -682,6 +1045,7 @@ unsafe fn ui() {
                 }
                 let ready = m.wParam == 2 || m.wParam == 1 && s.host;
                 let text = match m.wParam {
+                    4 => "配置解密失败。请使用同一个 Windows 账户授权并重试。",
                     3 => "网络进程已停止。请退出后重试，并检查网卡权限或安全软件。",
                     0 if m.lParam > 12 => "网卡未就绪，请退出后重试，检查是否有 VPN 地址冲突。",
                     0 => "正在启动虚拟网卡…",
@@ -717,12 +1081,13 @@ pub fn run() {
         if a.len() == 1 {
             ui()
         } else if a.len() == 6 && a[1] == "worker" {
-            if let (Ok(hwnd), Ok(pid), Ok(slot), Some(room)) = (
-                a[2].parse::<usize>(),
-                a[3].parse(),
-                a[4].parse(),
-                Room::parse(&a[5]),
-            ) {
+            if let (Ok(hwnd), Ok(pid), Ok(slot)) =
+                (a[2].parse::<usize>(), a[3].parse(), a[4].parse())
+            {
+                let Some(room) = decode(&a[5]).and_then(|b| unseal(&b)) else {
+                    PostMessageW(hwnd as HWND, STATUS, 4, 0);
+                    return;
+                };
                 let _ = worker(hwnd as HWND, pid, room, slot);
                 PostMessageW(hwnd as HWND, STATUS, 3, 0);
             }
