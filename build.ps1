@@ -12,6 +12,7 @@ Expand-Archive -LiteralPath $zip -DestinationPath vendor -Force
 foreach ($file in 'easytier-core.exe','easytier-cli.exe','wintun.dll') {
     Copy-Item "vendor/easytier-windows-x86_64/$file" vendor -Force
 }
+& ./scripts/Test-Connect.ps1
 cargo test --locked
 if ($LASTEXITCODE) { throw 'Tests failed' }
 cargo build --release --locked

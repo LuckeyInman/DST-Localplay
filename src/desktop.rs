@@ -117,7 +117,7 @@ unsafe fn worker(h: HWND, pid: u32, r: Room, slot: u16) -> std::io::Result<()> {
             "-r",
             &rpc,
             "-p",
-            &format!("tcp://{}", r.node),
+            &endpoint(&r.node),
         ])
         .spawn()?;
     let mut count = 0;
@@ -191,10 +191,31 @@ unsafe fn msg(h: HWND, s: &str) {
         MB_ICONINFORMATION,
     );
 }
+fn pref() -> std::io::Result<PathBuf> {
+    let root =
+        std::env::var_os("LOCALAPPDATA").ok_or_else(|| std::io::Error::other("LocalAppData"))?;
+    Ok(PathBuf::from(root).join("LocalPlay").join("node.txt"))
+}
+fn save_node(node: &str) -> std::io::Result<()> {
+    if !valid_node(node) {
+        return Err(std::io::Error::other(
+            "格式应为 域名:端口 或 tcp/udp/ws/wss://域名:端口",
+        ));
+    }
+    store_node(&pref()?, node)
+}
+fn saved_node() -> String {
+    pref()
+        .and_then(std::fs::read_to_string)
+        .ok()
+        .filter(|v| valid_node(v))
+        .unwrap_or_else(|| DEFAULT_NODE.into())
+}
 struct Session {
     room: Room,
     host: bool,
     started: bool,
+    guide: Option<std::process::Child>,
 }
 unsafe fn start(h: HWND, host: bool) -> Option<Session> {
     let (r, slot) = if host {
@@ -225,6 +246,7 @@ unsafe fn start(h: HWND, host: bool) -> Option<Session> {
             return None;
         };
         if r.node != DEFAULT_NODE
+            && r.node != saved_node()
             && MessageBoxW(
                 h,
                 w(format!(
@@ -261,8 +283,11 @@ unsafe fn start(h: HWND, host: bool) -> Option<Session> {
         msg(h, "未能启动 EasyTier。创建虚拟网卡需要允许管理员请求。");
         return None;
     }
-    for id in [10, 11, 12, 13, 20, 21] {
+    for id in [10, 11, 12, 13, 20, 21, 25, 26, 28] {
         EnableWindow(GetDlgItem(h, id), 0);
+    }
+    if host && save_node(&r.node).is_err() {
+        msg(h, "节点仅本次生效，未能写入本地配置。")
     }
     SendMessageW(GetDlgItem(h, 10), CB_SETCURSEL, r.game, 0);
     set(h, 11, &r.port.to_string());
@@ -293,27 +318,86 @@ unsafe fn start(h: HWND, host: bool) -> Option<Session> {
             "复制入服内容"
         },
     );
+    if host {
+        set(h, 23, "启动游戏");
+        set(h, 34, "房主请在游戏中开服，只有加入方会运行菜单脚本。")
+    }
     set(h, 32, &r.paste());
     Some(Session {
         room: r,
         host,
         started: false,
+        guide: None,
     })
 }
-unsafe fn launch(h: HWND, s: &Session) {
-    let id = GAMES[s.room.game].2;
-    if id != 0
-        && ShellExecuteW(
-            h,
-            w("open").as_ptr(),
-            w(format!("steam://rungameid/{id}")).as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        ) as usize
-            <= 32
+
+impl Session {
+    fn stop(&mut self) {
+        if let Some(mut child) = self.guide.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop()
+    }
+}
+unsafe fn launch(h: HWND, s: &mut Session) {
+    s.stop();
+    let Some(uri) = s.room.steam(s.host) else {
+        return;
+    };
+    if ShellExecuteW(
+        h,
+        w("open").as_ptr(),
+        w(uri).as_ptr(),
+        null(),
+        null(),
+        SW_SHOWNORMAL,
+    ) as usize
+        <= 32
     {
-        msg(h, "无法唤起 Steam，请手动启动游戏。")
+        msg(h, "无法唤起 Steam，请手动启动游戏。");
+        return;
+    }
+    if s.host {
+        return;
+    }
+    if SendMessageW(GetDlgItem(h, 28), BM_GETCHECK, 0, 0) != 1 {
+        set(h, 34, "自动菜单已关闭。请使用上方提示进入游戏。");
+        return;
+    }
+    let Some(sys) = std::env::var_os("SystemRoot") else {
+        return;
+    };
+    // Script text is compiled into the program. No invite data or IP enters PowerShell.
+    let ps = PathBuf::from(sys).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    match Command::new(ps)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            include_str!("../scripts/Connect.ps1").trim_start_matches('\u{feff}'),
+        ])
+        .env("LP_GAME", s.room.game.to_string())
+        .creation_flags(HIDE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => {
+            s.guide = Some(child);
+            set(
+                h,
+                34,
+                "等待游戏前台菜单（最多 3 分钟），识别成功后自动打开连接入口。",
+            );
+            EnableWindow(GetDlgItem(h, 27), 1);
+        }
+        Err(_) => set(h, 34, "无法运行菜单脚本，请按上方提示手动连接。"),
     }
 }
 unsafe fn put(h: HWND, s: &Session) {
@@ -367,12 +451,12 @@ unsafe fn ui() {
     let h = CreateWindowExW(
         0,
         class.as_ptr(),
-        w("LocalPlay    /    EasyTier   ·   0.1").as_ptr(),
+        w("LocalPlay    /    EasyTier   ·   0.2").as_ptr(),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         600,
-        580,
+        626,
         null_mut(),
         null_mut(),
         inst,
@@ -447,12 +531,24 @@ unsafe fn ui() {
         24,
         regular,
     );
-    label(3, "加入朋友的房间", 24, 96, 520, 24, bold);
+    label(3, "加入朋友的房间", 24, 96, 214, 24, bold);
+    let auto = add(
+        28,
+        "BUTTON",
+        "自动打开连接入口（本机识别）",
+        286,
+        92,
+        269,
+        28,
+        BS_AUTOCHECKBOX as u32,
+        regular,
+    );
+    SendMessageW(auto, BM_SETCHECK, 1, 0);
     edit(13, "", 24, 128, 365);
-    button(21, "加入并启动游戏", 399, 125, 156);
+    button(21, "连接并启动游戏", 399, 125, 156);
     label(4, "创建房间", 24, 186, 180, 25, bold);
     label(5, "游戏端口", 245, 186, 95, 25, regular);
-    label(6, "EasyTier 共享节点（TCP）", 344, 186, 220, 25, regular);
+    label(6, "共享节点（地址及端口）", 344, 186, 220, 25, regular);
     let combo = add(
         10,
         "COMBOBOX",
@@ -469,8 +565,10 @@ unsafe fn ui() {
     }
     SendMessageW(combo, CB_SETCURSEL, 0, 0);
     edit(11, "10999", 245, 216, 88);
-    edit(12, DEFAULT_NODE, 344, 216, 211);
-    button(20, "创建房间并复制邀请码", 24, 259, 531);
+    edit(12, &saved_node(), 344, 216, 211);
+    button(20, "创建房间并复制邀请码", 24, 259, 309);
+    button(25, "保存节点", 344, 259, 100);
+    button(26, "恢复默认", 454, 259, 101);
     label(
         30,
         "等待操作   ·   复制邀请码后点击加入，游戏与端口自动填好。",
@@ -484,7 +582,19 @@ unsafe fn ui() {
     let result = edit(32, "", 24, 423, 531);
     SendMessageW(result, 0x00CF, 1, 0);
     button(22, "复制", 24, 466, 145);
-    button(23, "启动游戏", 180, 466, 130);
+    button(23, "重新启动连接", 179, 466, 119);
+    button(27, "停止脚本", 305, 466, 98);
+    EnableWindow(GetDlgItem(h, 27), 0);
+    label(
+        34,
+        "加入时使用本机文字识别辅助打开游戏菜单，可随时停止。",
+        24,
+        538,
+        538,
+        40,
+        regular,
+    );
+    SetTimer(h, 1, 600, None);
     button(24, "退出并断开", 410, 466, 145);
     for id in [22, 23] {
         EnableWindow(GetDlgItem(h, id), 0);
@@ -509,12 +619,33 @@ unsafe fn ui() {
                     session = start(h, id == 20);
                 }
                 22 | 23 => {
-                    if let Some(s) = session.as_ref() {
+                    if let Some(s) = session.as_mut() {
                         if id == 22 {
                             put(h, s)
                         } else {
                             launch(h, s)
                         }
+                    }
+                }
+                25 | 26 if session.is_none() => {
+                    let val = if id == 26 {
+                        DEFAULT_NODE.to_string()
+                    } else {
+                        get(h, 12).trim().to_string()
+                    };
+                    match save_node(&val) {
+                        Ok(()) => {
+                            set(h, 12, &val);
+                            set(h, 33, "节点已保存，下次开房自动使用。")
+                        }
+                        Err(e) => msg(h, &format!("无法保存节点：{e}")),
+                    }
+                }
+                27 => {
+                    if let Some(s) = session.as_mut() {
+                        s.stop();
+                        EnableWindow(GetDlgItem(h, 27), 0);
+                        set(h, 34, "菜单脚本已停止，组网保持连接。")
                     }
                 }
                 24 => {
@@ -524,8 +655,31 @@ unsafe fn ui() {
             }
             continue;
         }
+        if m.hwnd == h && m.message == WM_TIMER {
+            if let Some(s) = session.as_mut() {
+                if let Some(status) = s.guide.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
+                    s.guide = None;
+                    EnableWindow(GetDlgItem(h, 27), 0);
+                    set(
+                        h,
+                        34,
+                        if status.success() {
+                            "已发送菜单操作。请确认窗口，按需粘贴并回车。"
+                        } else {
+                            "未识别到菜单或系统不支持 OCR，请按上方提示手动连接。"
+                        },
+                    );
+                }
+            }
+            continue;
+        }
         if m.hwnd == h && m.message == STATUS {
             if let Some(s) = session.as_mut() {
+                if m.wParam != 2 && s.guide.is_some() {
+                    s.stop();
+                    EnableWindow(GetDlgItem(h, 27), 0);
+                    set(h, 34, "房主连接中断，脚本已停止。恢复后可点重新启动连接。")
+                }
                 let ready = m.wParam == 2 || m.wParam == 1 && s.host;
                 let text = match m.wParam {
                     3 => "网络进程已停止。请退出后重试，并检查网卡权限或安全软件。",

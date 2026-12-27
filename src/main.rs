@@ -17,7 +17,7 @@ const GAMES: [Game; 5] = [
         10999,
         322330,
         "在「创建游戏」载入原存档，保留原在线模式。",
-        "主菜单按 ~ 打开控制台，粘贴后回车。",
+        "控制台打开后粘贴并回车。未打开时在主菜单按 ~。",
     ),
     Game(
         "星露谷物语",
@@ -38,7 +38,7 @@ const GAMES: [Game; 5] = [
         7777,
         2399830,
         "请先在本机运行 ASA 专用服务器。按钮仅启动客户端。",
-        "主菜单启用控制台，按 ~ 粘贴命令并回车。",
+        "先启用控制台。若未打开请按 ~，再粘贴命令并回车。",
     ),
     Game(
         "其他局域网游戏",
@@ -57,7 +57,28 @@ struct Room {
     id: String,
     key: String,
 }
+fn store_node(file: &std::path::Path, node: &str) -> std::io::Result<()> {
+    if !valid_node(node) {
+        return Err(std::io::Error::other("invalid endpoint"));
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(file, node)
+}
+fn endpoint(s: &str) -> String {
+    if s.contains("://") {
+        s.to_owned()
+    } else {
+        format!("tcp://{s}")
+    }
+}
 fn valid_node(s: &str) -> bool {
+    let s = match s.split_once("://") {
+        Some(("tcp" | "udp" | "ws" | "wss", v)) => v,
+        Some(_) => return false,
+        None => s,
+    };
     let Some((h, p)) = s.split_once(':') else {
         return false;
     };
@@ -98,6 +119,20 @@ impl Room {
             id: f[4].into(),
             key: f[5].into(),
         })
+    }
+    fn steam(&self, host: bool) -> Option<String> {
+        let id = GAMES[self.game].2;
+        if id == 0 {
+            return None;
+        }
+        if !host && self.game == 2 {
+            return Some(format!(
+                "steam://run/{id}//-join%20{}%20-port%20{}/",
+                self.ip(1),
+                self.port
+            ));
+        }
+        Some(format!("steam://rungameid/{id}"))
     }
     fn code(&self) -> String {
         format!(
@@ -186,6 +221,59 @@ mod tests {
             r.port = GAMES[g].1;
             assert_eq!(&r.paste(), want)
         }
+    }
+    #[test]
+    fn preferences() {
+        let dir = std::env::temp_dir().join(format!("localplay-test-{}", std::process::id()));
+        let file = dir.join("node.txt");
+        store_node(&file, "udp://my.node:11010").unwrap();
+        assert!(store_node(&file, "invalid").is_err());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "udp://my.node:11010"
+        );
+        store_node(&file, DEFAULT_NODE).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), DEFAULT_NODE);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn protocols() {
+        for addr in [
+            "udp://1.2.3.4:11010",
+            "ws://my.node:8080",
+            "wss://my.node:443",
+            "tcp://foo:1",
+            "example.com:11010",
+        ] {
+            let mut r = sample();
+            r.node = addr.into();
+            assert_eq!(Room::parse(&r.code()), Some(r));
+        }
+        assert_eq!(endpoint("host:123"), "tcp://host:123");
+        assert_eq!(endpoint("udp://host:123"), "udp://host:123");
+        for bad in [
+            "http://foo:1",
+            "ws://a:1/x",
+            "udp://a:1|b",
+            "tcp://foo:1 -p",
+            "ws://foo@b:2",
+        ] {
+            assert!(!valid_node(bad))
+        }
+    }
+    #[test]
+    fn startup() {
+        let mut r = sample();
+        r.game = 2;
+        r.port = 7779;
+        assert_eq!(
+            r.steam(false).unwrap(),
+            "steam://run/105600//-join%2010.32.0.1%20-port%207779/"
+        );
+        assert_eq!(r.steam(true).unwrap(), "steam://rungameid/105600");
+        r.game = 4;
+        assert_eq!(r.steam(false), None);
     }
     #[test]
     fn peers() {
