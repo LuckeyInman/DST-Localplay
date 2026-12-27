@@ -1,97 +1,133 @@
-//! Store only the validated game network profile as a Windows RCDATA resource.
-//! The distribution executable remains untouched. This is portable, not secret storage.
+//! Single-file export. Only validated Room data is stored after the unsigned
+//! executable. Anyone receiving the file can read the network credentials.
 use super::*;
-use std::{io, path::Path};
-const DATA: *const u16 = 10usize as _;
-const PROFILE: *const u16 = 501usize as _;
-unsafe fn read_profile(module: HMODULE) -> io::Result<Option<Room>> {
-    let res = FindResourceW(module, PROFILE, DATA);
-    if res.is_null() {
-        let error = GetLastError();
-        if matches!(
-            error,
-            ERROR_RESOURCE_DATA_NOT_FOUND
-                | ERROR_RESOURCE_TYPE_NOT_FOUND
-                | ERROR_RESOURCE_NAME_NOT_FOUND
-                | ERROR_RESOURCE_LANG_NOT_FOUND
-        ) {
-            return Ok(None);
-        }
-        return Err(io::Error::from_raw_os_error(error as i32));
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::Path,
+    time::Duration,
+};
+use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MoveFileW, MOVEFILE_REPLACE_EXISTING};
+
+const MAGIC: &[u8; 16] = b"LocalPlayRoom005";
+const TRAILER: u64 = 20;
+
+fn read_profile(file: &mut File) -> io::Result<Option<Room>> {
+    let end = file.seek(SeekFrom::End(-(TRAILER as i64)))?;
+    let mut trailer = [0; TRAILER as usize];
+    file.read_exact(&mut trailer)?;
+    if &trailer[4..] != MAGIC {
+        return Ok(None);
     }
-    let n = SizeofResource(module, res) as usize;
-    let bytes = LockResource(LoadResource(module, res)) as *const u8;
-    if bytes.is_null() || !(1..=1200).contains(&n) {
+    let n = u32::from_le_bytes(trailer[..4].try_into().unwrap()) as u64;
+    if !(1..=1200).contains(&n) || n >= end {
         return Err(io::Error::other("朋友配置大小异常"));
     }
-    let text =
-        std::str::from_utf8(std::slice::from_raw_parts(bytes, n)).map_err(io::Error::other)?;
-    Room::parse(text)
+    file.seek(SeekFrom::Start(end - n))?;
+    let mut data = vec![0; n as usize];
+    file.read_exact(&mut data)?;
+    Room::parse(std::str::from_utf8(&data).map_err(io::Error::other)?)
         .map(Some)
         .ok_or_else(|| io::Error::other("朋友配置无效"))
 }
+
+fn busy(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+fn retry<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for ms in [50, 100, 200, 300, 400, 500] {
+        match op() {
+            Err(e) if busy(&e) => std::thread::sleep(Duration::from_millis(ms)),
+            result => return result,
+        }
+    }
+    op()
+}
 pub(super) fn bundled() -> Result<Option<Room>, &'static str> {
-    unsafe { read_profile(null_mut()) }
+    retry(|| read_profile(&mut File::open(std::env::current_exe()?)?))
         .map_err(|_| "无法读取内置网络设置，请让房主重新导出朋友版。")
 }
-unsafe fn embed(path: &Path, room: &Room) -> io::Result<()> {
-    let path = w(path);
-    let data = room.serialize();
-    let handle = BeginUpdateResourceW(path.as_ptr(), 0);
-    if handle.is_null() {
-        return Err(io::Error::last_os_error());
+
+fn publish(temp: &Path, path: &Path) -> io::Result<PathBuf> {
+    match retry(|| {
+        if unsafe {
+            MoveFileExW(
+                w(temp).as_ptr(),
+                w(path).as_ptr(),
+                MOVEFILE_REPLACE_EXISTING,
+            )
+        } != 0
+        {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }) {
+        Ok(()) => return Ok(path.into()),
+        Err(e) if busy(&e) && path.is_file() => {}
+        Err(e) => return Err(e),
     }
-    if UpdateResourceW(
-        handle,
-        DATA,
-        PROFILE,
-        0,
-        data.as_ptr() as _,
-        data.len() as u32,
-    ) == 0
-    {
-        let err = io::Error::last_os_error();
-        EndUpdateResourceW(handle, 1);
-        return Err(err);
+    // Never overwrite a numbered file the user did not select.
+    for i in 2..=999 {
+        let mut name = path.file_stem().unwrap().to_owned();
+        name.push(format!(" ({i}).exe"));
+        let alt = path.with_file_name(name);
+        if unsafe { MoveFileW(w(temp).as_ptr(), w(&alt).as_ptr()) } != 0 {
+            return Ok(alt);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::AlreadyExists {
+            return Err(e);
+        }
     }
-    if EndUpdateResourceW(handle, 0) == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let module = LoadLibraryExW(
-        path.as_ptr(),
-        null_mut(),
-        LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE,
-    );
-    if module.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let loaded = read_profile(module);
-    FreeLibrary(module);
-    if loaded?.as_ref() != Some(room) {
-        return Err(io::Error::other("朋友版配置校验失败"));
-    }
-    Ok(())
+    Err(io::Error::other("请另选文件名"))
 }
-pub(super) fn write_guest(path: &Path, r: &Room) -> io::Result<()> {
+
+pub(super) fn write_guest(path: &Path, r: &Room) -> io::Result<PathBuf> {
     let source = std::env::current_exe()?;
     if path == source
-        || path
-            .file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case("LocalPlay.exe"))
+        || path.file_name().is_some_and(|n| {
+            n.eq_ignore_ascii_case("LocalPlay.exe")
+                || source
+                    .file_name()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(n))
+        })
     {
         return Err(io::Error::other("请另取文件名，保留房主版程序。"));
     }
-    let temp = path.with_file_name(format!("LocalPlay-{:032x}.tmp.exe", rand()));
-    let mut dst = std::fs::File::create_new(&temp)?;
-    let result = (|| {
-        io::copy(&mut std::fs::File::open(source)?, &mut dst)?;
+    let mut input = retry(|| File::open(&source))
+        .map_err(|e| io::Error::other(format!("读取房主版失败：{e}")))?;
+    let temp = path.with_file_name(format!("LocalPlay-{:032x}.tmp", rand()));
+    let mut dst = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&temp)
+        .map_err(|e| io::Error::other(format!("无法创建临时文件，请换一个保存目录：{e}")))?;
+    let result = (move || -> io::Result<()> {
+        io::copy(&mut input, &mut dst)?;
+        let data = r.serialize();
+        dst.write_all(data.as_bytes())?;
+        dst.write_all(&(data.len() as u32).to_le_bytes())?;
+        dst.write_all(MAGIC)?;
         dst.sync_all()?;
-        drop(dst);
-        unsafe { embed(&temp, r)? };
-        std::fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temp);
+        if read_profile(&mut dst)?.as_ref() != Some(r) {
+            return Err(io::Error::other("配置校验失败"));
+        }
+        Ok(())
+    })()
+    .map_err(|e| io::Error::other(format!("写入或校验朋友版失败：{e}")))
+    .and_then(|_| {
+        publish(&temp, path)
+            .map_err(|e| io::Error::other(format!("保存朋友版失败，请换一个目录或文件名：{e}")))
+    });
+    if let Err(ref e) = result {
+        if retry(|| fs::remove_file(&temp)).is_err() && temp.exists() {
+            return Err(io::Error::other(format!(
+                "{e}\n请删除含网络配置的临时文件：{}",
+                temp.display()
+            )));
+        }
     }
     result
 }
@@ -152,5 +188,64 @@ mod tests {
             assert_eq!(room, example());
             assert_eq!(room.ip(room.guest_slot(1)), "10.42.3.11");
         }
+    }
+
+    fn folder() -> Temp {
+        let dir = Temp(std::env::temp_dir().join(format!("lp-test-{:032x}", rand())));
+        fs::create_dir(&dir.0).unwrap();
+        dir
+    }
+    fn lock(path: &Path) -> File {
+        use std::os::windows::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap()
+    }
+    #[test]
+    fn temporary_lock_retries() {
+        let dir = folder();
+        let temp = dir.0.join("stage.tmp");
+        let target = dir.0.join("朋友.exe");
+        fs::write(&temp, b"new").unwrap();
+        let guard = lock(&temp);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(180));
+            drop(guard);
+        });
+        assert_eq!(publish(&temp, &target).unwrap(), target);
+        release.join().unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"new");
+    }
+    #[test]
+    fn locked_destination_preserves_both_existing_files() {
+        let dir = folder();
+        let target = dir.0.join("朋友.exe");
+        let second = dir.0.join("朋友 (2).exe");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&second, b"keep").unwrap();
+        let guard = lock(&target);
+        let saved = write_guest(&target, &example()).unwrap();
+        drop(guard);
+        assert_eq!(saved, dir.0.join("朋友 (3).exe"));
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(fs::read(second).unwrap(), b"keep");
+        assert_eq!(
+            read_profile(&mut File::open(saved).unwrap()).unwrap(),
+            Some(example())
+        );
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 3);
+    }
+    #[test]
+    fn invalid_trailer_rejected() {
+        let dir = folder();
+        let file = dir.0.join("bad.tmp");
+        fs::write(
+            &file,
+            [&b"test"[..], &u32::MAX.to_le_bytes(), MAGIC].concat(),
+        )
+        .unwrap();
+        assert!(read_profile(&mut File::open(file).unwrap()).is_err());
     }
 }

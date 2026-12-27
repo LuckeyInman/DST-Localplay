@@ -323,7 +323,11 @@ unsafe fn export(h: HWND, r: &Room) -> std::io::Result<()> {
         nMaxFile: file.len() as u32,
         lpstrDefExt: ext.as_ptr(),
         lpstrTitle: title.as_ptr(),
-        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        Flags: OFN_OVERWRITEPROMPT
+            | OFN_NOTESTFILECREATE
+            | OFN_SHAREAWARE
+            | OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR,
         ..zeroed()
     };
     if GetSaveFileNameW(&mut dlg) == 0 {
@@ -338,7 +342,16 @@ unsafe fn export(h: HWND, r: &Room) -> std::io::Result<()> {
     {
         return Err(std::io::Error::other("请使用 .exe 后缀"));
     }
-    portable::write_guest(&path, r)?;
+    let saved = portable::write_guest(&path, r)?;
+    if saved != path {
+        msg(
+            h,
+            &format!(
+                "原文件被占用或无法覆盖。朋友版已另存为：\r\n{}",
+                saved.display()
+            ),
+        );
+    }
     set(h, 33, "已导出朋友版 EXE，仅私发给信任的朋友。");
     Ok(())
 }

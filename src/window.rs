@@ -755,9 +755,9 @@ impl Model {
         match (self.view, id) {
             (_, 71) => {
                 let text=concat!(
-                    "LocalPlay 0.5   ·   EasyTier 2.7.2 (LGPL v3)\r\n",
+                    "LocalPlay 0.5.1   ·   EasyTier 2.7.2 (LGPL v3)\r\n",
                     "https://github.com/EasyTier/EasyTier/archive/refs/tags/v2.7.2.tar.gz\r\n",
-                    "Build options: https://github.com/LuckeyInman/DST-Localplay/blob/v0.5.0/scripts/Build-Runtime.ps1\r\n\r\n",
+                    "Build options: https://github.com/LuckeyInman/DST-Localplay/blob/v0.5.1/scripts/Build-Runtime.ps1\r\n\r\n",
                     include_str!("../licenses/EasyTier-LGPL.txt"),"\n",
                     include_str!("../licenses/GPL-3.txt"),"\n",
                     include_str!("../licenses/Wintun.txt"),"\n",
@@ -1000,7 +1000,7 @@ pub(super) unsafe fn ui() {
     let h = CreateWindowExW(
         0,
         class.as_ptr(),
-        w("LocalPlay   ·   0.5").as_ptr(),
+        w("LocalPlay   ·   0.5.1").as_ptr(),
         style,
         ((GetSystemMetrics(SM_CXSCREEN) - ww) / 2).max(0),
         ((GetSystemMetrics(SM_CYSCREEN) - wh) / 2).max(0),
