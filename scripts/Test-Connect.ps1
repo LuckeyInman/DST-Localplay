@@ -13,6 +13,14 @@ $cases=@(
     @(2,0,'多人模式','next'),
     @(2,1,'Join via IP','join'),
     @(2,1,'Player 1',''),
+    @(2,1,'Enter Server IP Address:', 'address'),
+    @(2,1,'输入服务器IP地址：','address'),
+    @(2,2,'输入服务器IP地址：',''),
+    @(2,2,'Enter Server Port:', 'port'),
+    @(2,2,'输入服务器端口','port'),
+    @(2,2,'Enter Server Password:', ''),
+    @(1,1,'输入服务器端口',''),
+    @(3,0,'Enter Server IP Address:', ''),
     @(3,0,'JOIN GAME','console'),
     @(3,0,'Join Game Now','')
 )
@@ -21,3 +29,9 @@ foreach ($case in $cases) {
     if ($actual -ne $case[3]) {throw "Unexpected action for $case : $actual"}
 }
 Write-Output "$($cases.Count) menu tests passed"
+
+Add-WindowHelper
+if ([LPWindow]::InputSize() -ne 40) {throw 'Unexpected Windows x64 INPUT layout'}
+$dummy = [LPWindow+Box]::new()
+if ([LPWindow]::Tap([IntPtr]::Zero,$dummy,13,$false,0)) {throw 'Invalid input target accepted'}
+Write-Output 'Checked x64 input bindings and invalid target guard'

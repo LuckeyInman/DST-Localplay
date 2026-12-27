@@ -755,9 +755,9 @@ impl Model {
         match (self.view, id) {
             (_, 71) => {
                 let text=concat!(
-                    "LocalPlay 0.5.1   ·   EasyTier 2.7.2 (LGPL v3)\r\n",
+                    "LocalPlay 0.6.0   ·   EasyTier 2.7.2 (LGPL v3)\r\n",
                     "https://github.com/EasyTier/EasyTier/archive/refs/tags/v2.7.2.tar.gz\r\n",
-                    "Build options: https://github.com/LuckeyInman/DST-Localplay/blob/v0.5.1/scripts/Build-Runtime.ps1\r\n\r\n",
+                    "Build options: https://github.com/LuckeyInman/DST-Localplay/blob/v0.6.0/scripts/Build-Runtime.ps1\r\n\r\n",
                     include_str!("../licenses/EasyTier-LGPL.txt"),"\n",
                     include_str!("../licenses/GPL-3.txt"),"\n",
                     include_str!("../licenses/Wintun.txt"),"\n",
@@ -860,20 +860,20 @@ impl Model {
                     if !s.ready {
                         return;
                     }
-                    put(h, s);
+                    let seq = put(h, s);
                     if s.room.game != 4 {
-                        launch(h, s);
+                        launch(h, s, seq);
                     }
                 }
             }
             (View::Guest, 23) => {
                 if let Some(s) = &self.session {
-                    put(h, s)
+                    put(h, s);
                 }
             }
             (View::Host, 23) => {
                 if let Some(s) = &mut self.session {
-                    launch(h, s)
+                    launch(h, s, 0)
                 }
             }
             (View::Guest, 27 | 28) => {
@@ -882,7 +882,7 @@ impl Model {
                         s.stop();
                     }
                     EnableWindow(GetDlgItem(h, 27), 0);
-                    set(h, 34, "菜单辅助已停止，网络仍保持连接。");
+                    set(h, 34, "入服辅助已停止，网络仍保持连接。");
                 }
             }
             (_, 24) => {
@@ -943,7 +943,7 @@ impl Model {
             }
         } else if !s.started && matches!(status, 1 | 2) {
             s.started = true;
-            launch(h, s);
+            launch(h, s, 0);
         }
     }
 }
@@ -1000,7 +1000,7 @@ pub(super) unsafe fn ui() {
     let h = CreateWindowExW(
         0,
         class.as_ptr(),
-        w("LocalPlay   ·   0.5.1").as_ptr(),
+        w("LocalPlay   ·   0.6.0").as_ptr(),
         style,
         ((GetSystemMetrics(SM_CXSCREEN) - ww) / 2).max(0),
         ((GetSystemMetrics(SM_CYSCREEN) - wh) / 2).max(0),
@@ -1118,7 +1118,7 @@ pub(super) unsafe fn ui() {
     button(23, "复制入服内容", 269, 331, 183, 46);
     add(
         28,
-        "自动打开连接入口",
+        "自动切英文并入服",
         41,
         393,
         205,
@@ -1205,10 +1205,15 @@ pub(super) unsafe fn ui() {
                             set(
                                 h,
                                 34,
-                                if status.success() {
-                                    "已操作菜单，请确认游戏画面。"
-                                } else {
-                                    "未识别到菜单，请按上方提示手动连接。"
+                                match status.code() {
+                                    Some(0) => "已发送入服按键，请在游戏内确认结果。",
+                                    Some(4) => "剪贴板已改变，已停止。请重新点击加入游戏。",
+                                    Some(5) => "未能切换英文，请切换输入法后手动连接。",
+                                    Some(6) => "游戏窗口或按键状态改变，已停止自动输入。",
+                                    _ if s.room.game == 2 => {
+                                        "已请求 Steam 直连，请选角色或手动输入地址。"
+                                    }
+                                    _ => "未识别到连接入口，请按上方提示手动连接。",
                                 },
                             );
                         }

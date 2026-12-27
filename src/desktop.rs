@@ -175,10 +175,10 @@ unsafe fn worker(h: HWND, pid: u32, r: Room, slot: u16) -> std::io::Result<()> {
     CloseHandle(parent);
     Ok(())
 }
-unsafe fn copy(h: HWND, s: &str) -> bool {
+unsafe fn copy(h: HWND, s: &str) -> u32 {
     let v = w(s);
     if OpenClipboard(h) == 0 {
-        return false;
+        return 0;
     }
     let m = GlobalAlloc(GMEM_MOVEABLE, v.len() * 2);
     let mut ok = false;
@@ -193,8 +193,9 @@ unsafe fn copy(h: HWND, s: &str) -> bool {
             GlobalFree(m);
         }
     }
+    let seq = if ok { GetClipboardSequenceNumber() } else { 0 };
     CloseClipboard();
-    ok
+    seq
 }
 unsafe fn set(h: HWND, id: i32, s: &str) {
     let ctl = GetDlgItem(h, id);
@@ -448,7 +449,7 @@ impl Drop for Session {
         self.stop()
     }
 }
-unsafe fn launch(h: HWND, s: &mut Session) {
+unsafe fn launch(h: HWND, s: &mut Session, seq: u32) {
     s.stop();
     let Some(uri) = s.room.steam(s.host) else {
         return;
@@ -470,7 +471,11 @@ unsafe fn launch(h: HWND, s: &mut Session) {
         return;
     }
     if SendMessageW(GetDlgItem(h, 28), BM_GETCHECK, 0, 0) != 1 {
-        set(h, 34, "自动菜单已关闭。请使用上方提示进入游戏。");
+        set(h, 34, "自动入服已关闭。请使用上方提示进入游戏。");
+        return;
+    }
+    if seq == 0 {
+        set(h, 34, "未复制入服内容，已暂停辅助。");
         return;
     }
     let Some(sys) = std::env::var_os("SystemRoot") else {
@@ -486,6 +491,8 @@ unsafe fn launch(h: HWND, s: &mut Session) {
             include_str!("../scripts/Connect.ps1").trim_start_matches('\u{feff}'),
         ])
         .env("LP_GAME", s.room.game.to_string())
+        .env("LP_SEQ", seq.to_string())
+        .env("LP_PORT", s.room.port.to_string())
         .creation_flags(HIDE)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -494,24 +501,27 @@ unsafe fn launch(h: HWND, s: &mut Session) {
     {
         Ok(child) => {
             s.guide = Some(child);
-            set(h, 34, "正在识别游戏菜单，最长等待 3 分钟。");
+            set(h, 34, "请保持游戏在前台，3 分钟内尝试切英文并入服。");
             EnableWindow(GetDlgItem(h, 27), 1);
         }
         Err(_) => set(h, 34, "无法运行菜单脚本，请按上方提示手动连接。"),
     }
 }
-unsafe fn put(h: HWND, s: &Session) {
-    if !s.host {
-        set(
-            h,
-            33,
-            if copy(h, &s.room.paste()) {
-                "已复制入服内容，可在游戏中粘贴。"
-            } else {
-                "剪贴板正忙，请重试。"
-            },
-        );
+unsafe fn put(h: HWND, s: &Session) -> u32 {
+    if s.host {
+        return 0;
     }
+    let seq = copy(h, &s.room.paste());
+    set(
+        h,
+        33,
+        if seq != 0 {
+            "已复制入服内容，可在游戏中粘贴。"
+        } else {
+            "剪贴板正忙，请重试。"
+        },
+    );
+    seq
 }
 #[path = "window.rs"]
 mod window;

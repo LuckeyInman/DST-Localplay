@@ -1,4 +1,4 @@
-﻿# Windows PowerShell 5.1. LocalPlay supplies only a numeric game index.
+﻿# Windows PowerShell 5.1. LocalPlay supplies only numeric game, port and clipboard sequence values.
 $ErrorActionPreference = 'Stop'
 function Find-Action($game, $stage, $text) {
     $t = $text.ToLowerInvariant() -replace '[\s\-·:：.…]',''
@@ -11,7 +11,9 @@ function Find-Action($game, $stage, $text) {
             if ($stage -eq 0 -and $t -match '^(合作|合作模式|多人合作|coop)$') {return 'next'}
         }
         2 {
-            if ($t -match '^(通过ip加入|通過ip加入|通过ip地址加入|joinviaip)$') {return 'join'}
+            if ($stage -lt 2 -and $t -match '^(请输入服务器ip地址|输入服务器ip地址|请输入ip地址|输入ip地址|輸入伺服器ip位址|enterserveripaddress|enterserverip|enteripaddress)$') {return 'address'}
+            if ($t -match '^(请输入服务器端口|输入服务器端口|请输入端口|输入端口|輸入伺服器連接埠|enterserverport|enterport)$') {return 'port'}
+            if ($stage -lt 2 -and $t -match '^(通过ip加入|通過ip加入|通过ip地址加入|joinviaip)$') {return 'join'}
             if ($stage -eq 0 -and $t -match '^(多人模式|多人游戏|multiplayer)$') {return 'next'}
         }
         3 {
@@ -51,12 +53,7 @@ function Read-Menu($rect) {
         $img.Dispose()
     }
 }
-function Start-Guide {
-    $game = [int]$env:LP_GAME
-    $names = @('dontstarve_steam','Stardew Valley','Terraria','ArkAscended')
-    if ($game -lt 0 -or $game -gt 3) {return 2}
-    Add-Type -AssemblyName System.Drawing
-    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+function Add-WindowHelper {
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -75,6 +72,61 @@ public static class LPWindow {
         Box box;
         if (!GetClientRect(hwnd,out box) || !ClientToScreen(hwnd,ref box)) return new Box();
         return box;
+    }
+    [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
+    [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint thread);
+    [DllImport("user32.dll")] static extern int GetKeyboardLayoutList(int count,[Out] IntPtr[] list);
+    [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr hwnd,uint msg,IntPtr w,IntPtr l);
+    [DllImport("imm32.dll")] static extern IntPtr ImmGetDefaultIMEWnd(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr hwnd,uint msg,IntPtr w,IntPtr l,uint flags,uint timeout,out UIntPtr result);
+    static bool EnglishLayout(IntPtr h) {return (h.ToInt64() & 1023)==9;}
+    static bool Ready(IntPtr hwnd,Box rect) {
+        if(hwnd!=GetForegroundWindow() || !rect.Equals(Area(hwnd))) return false;
+        foreach(int k in new int[]{1,2,13,16,17,18,91,92}) if(GetAsyncKeyState(k)<0) return false;
+        return true;
+    }
+    public static bool English(IntPtr hwnd,Box rect) {
+        if(!Ready(hwnd,rect)) return false;
+        int pid;
+        uint thread=GetWindowThreadProcessId(hwnd,out pid);
+        if(thread==0) return false;
+        if(EnglishLayout(GetKeyboardLayout(thread))) return true;
+        IntPtr[] layouts=new IntPtr[GetKeyboardLayoutList(0,null)];
+        int n=GetKeyboardLayoutList(layouts.Length,layouts);
+        for(int i=0;i<n;i++) {
+            if(!EnglishLayout(layouts[i])) continue;
+            // WM_INPUTLANGCHANGEREQUEST targets the game, never the desktop.
+            if(!Ready(hwnd,rect)) return false;
+            if(!PostMessageW(hwnd,0x50,IntPtr.Zero,layouts[i])) continue;
+            for(int j=0;j<10;j++) {
+                System.Threading.Thread.Sleep(50);
+                if(!Ready(hwnd,rect)) return false;
+                if(EnglishLayout(GetKeyboardLayout(thread))) return true;
+            }
+        }
+        // Chinese IME with no English layout: request direct input and verify.
+        IntPtr ime=ImmGetDefaultIMEWnd(hwnd);
+        UIntPtr state;
+        return ime!=IntPtr.Zero && Ready(hwnd,rect) &&
+            SendMessageTimeoutW(ime,0x283,(IntPtr)6,IntPtr.Zero,2,300,out state)!=IntPtr.Zero &&
+            SendMessageTimeoutW(ime,0x283,(IntPtr)5,IntPtr.Zero,2,300,out state)!=IntPtr.Zero &&
+            state==UIntPtr.Zero;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Input {
+        public uint type,align; public ushort key,scan; public uint flags,time; public UIntPtr extra;
+        // INPUT union must also fit MOUSEINPUT on Windows x64.
+        public ulong padding;
+    }
+    [DllImport("user32.dll")] static extern uint SendInput(uint count,Input[] keys,int size);
+    public static int InputSize() {return Marshal.SizeOf(typeof(Input));}
+    static Input Key(ushort vk,bool up) {
+        return new Input {type=1,key=vk,flags=up?2u:0u};
+    }
+    public static bool Tap(IntPtr hwnd,Box rect,ushort vk,bool ctrl,uint seq) {
+        if(!Ready(hwnd,rect) || GetClipboardSequenceNumber()!=seq || seq==0) return false;
+        Input[] keys=ctrl ? new Input[]{Key(17,false),Key(vk,false),Key(vk,true),Key(17,true)}
+                         : new Input[]{Key(vk,false),Key(vk,true)};
+        return SendInput((uint)keys.Length,keys,InputSize())==keys.Length;
     }
     public static bool Act(IntPtr hwnd,Box before,bool console,int x,int y) {
         Box now=Area(hwnd);
@@ -95,6 +147,14 @@ public static class LPWindow {
     }
 }
 '@
+}
+function Start-Guide {
+    $game = [int]$env:LP_GAME
+    $names = @('dontstarve_steam','Stardew Valley','Terraria','ArkAscended')
+    if ($game -lt 0 -or $game -gt 3) {return 2}
+    Add-Type -AssemblyName System.Drawing
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    Add-WindowHelper
     $null = [LPWindow]::SetProcessDPIAware()
     $null = [Windows.Storage.Streams.InMemoryRandomAccessStream,Windows.Storage.Streams,ContentType=WindowsRuntime]
     $null = [Windows.Storage.Streams.DataWriter,Windows.Storage.Streams,ContentType=WindowsRuntime]
@@ -107,6 +167,9 @@ public static class LPWindow {
     } | Select-Object -First 1
     $script:engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
     if (!$script:engine) {return 2}
+    $seq = [uint32]$env:LP_SEQ
+    $port = [uint16]$env:LP_PORT
+    if (!$seq -or !$port) {return 2}
     $stage = 0
     $previous = ''
     $deadline = [datetime]::UtcNow.AddMinutes(3)
@@ -116,9 +179,12 @@ public static class LPWindow {
         $owner = 0
         $null = [LPWindow]::GetWindowThreadProcessId($hw,[ref]$owner)
         $proc = Get-Process -Id $owner -ErrorAction SilentlyContinue
+        if (($previous -or $stage) -and $hw -ne $lastWindow) {return 6}
         if (!$proc -or $proc.ProcessName -ne $names[$game] -or $proc.MainWindowHandle -ne $hw) {$previous='';continue}
+        $lastWindow = $hw
         $rect = [LPWindow]::Area($hw)
         if ($rect.W -lt 480 -or $rect.H -lt 320) {continue}
+        if ([LPWindow]::GetClipboardSequenceNumber() -ne $seq) {return 4}
         $result = Read-Menu $rect
         $hit = ''
         foreach ($line in $result.Lines) {
@@ -138,11 +204,34 @@ public static class LPWindow {
             $x = [int]($b.X + $b.Width/2)
             $y = [int]($b.Y + $b.Height/2)
             $hit = "$hw/$action/$x/$y"
-            if ($previous -eq $hit -and [LPWindow]::Act($hw,$rect,($action -eq 'console'),$x,$y)) {
-                if ($action -ne 'next') {return 0}
-                $stage = 1
-                $hit = ''
-                Start-Sleep -Milliseconds 800
+            if ($previous -eq $hit) {
+                if ([LPWindow]::GetClipboardSequenceNumber() -ne $seq) {return 4}
+                if (![LPWindow]::English($hw,$rect)) {return 5}
+                if ($action -in 'console','next','join') {
+                    if (![LPWindow]::Act($hw,$rect,($action -eq 'console'),$x,$y)) {return 6}
+                    Start-Sleep -Milliseconds 850
+                }
+                if ($action -eq 'next' -or ($game -eq 2 -and $action -eq 'join')) {
+                    $stage = 1
+                    $hit = ''
+                } else {
+                    if (![LPWindow]::English($hw,$rect)) {return 5}
+                    if ($action -ne 'console') {
+                        if (![LPWindow]::Tap($hw,$rect,65,$true,$seq)) {return 6}
+                        Start-Sleep -Milliseconds 120
+                    }
+                    if ($action -eq 'port') {
+                        foreach ($digit in $port.ToString().ToCharArray()) {
+                            if (![LPWindow]::Tap($hw,$rect,[int]$digit,$false,$seq)) {return 6}
+                            Start-Sleep -Milliseconds 90
+                        }
+                    } elseif (![LPWindow]::Tap($hw,$rect,86,$true,$seq)) {return 6}
+                    Start-Sleep -Milliseconds 350
+                    if (![LPWindow]::Tap($hw,$rect,13,$false,$seq)) {return 6}
+                    if ($action -ne 'address') {return 0}
+                    $stage = 2
+                    $hit = ''
+                }
             }
             break
         }
