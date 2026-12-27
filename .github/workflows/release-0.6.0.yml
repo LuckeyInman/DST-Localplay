@@ -1,0 +1,70 @@
+name: Publish LocalPlay 0.6.0
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-0.6.0.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 55
+    permissions:
+      contents: write
+    env:
+      SOURCE_REV: c775b319d08b7be9397ab84dabf7dbe9d5791270
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_REV }}
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        id: runtime
+        with:
+          path: vendor
+          key: windows-x64-standalone-v1-${{ hashFiles('scripts/Build-Runtime.ps1') }}
+      - name: Check input helper under Windows PowerShell 5.1
+        shell: powershell
+        run: ./scripts/Test-Connect.ps1
+      - name: Build and test on Windows
+        shell: pwsh
+        run: |
+          if ('${{ steps.runtime.outputs.cache-hit }}' -eq 'true') {
+            ./build.ps1 -UseVerifiedRuntime
+          } else {
+            ./build.ps1
+          }
+          if (Select-String -Path src/*.rs -SimpleMatch -Pattern 'LP1|','邀请码' -Quiet) { throw 'Legacy sharing flow found' }
+          if (!(Test-Path 'target/release/LocalPlay.exe')) { throw 'Missing executable' }
+      - name: Package clean Windows and source archives
+        shell: pwsh
+        run: |
+          New-Item -Type Directory dist | Out-Null
+          Copy-Item target/release/LocalPlay.exe dist/
+          Copy-Item target/release/LocalPlay.exe LocalPlay-0.6.0-Windows-x64.exe
+          Copy-Item -Recurse licenses dist/
+          Get-Content -Raw -Encoding UTF8 README.md | Set-Content -Encoding utf8BOM dist/使用说明.txt
+          Compress-Archive -Path dist/* -DestinationPath LocalPlay-0.6.0-Windows-x64.zip
+          git archive --format=zip --output=LocalPlay-0.6.0-source.zip HEAD
+          if ($LASTEXITCODE) { throw 'Source packaging failed' }
+          Get-FileHash LocalPlay-*.zip,LocalPlay-*.exe | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Set-Content SHA256SUMS.txt -Encoding ascii
+      - name: Publish release with assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = @'
+          **房主下载 LocalPlay-0.6.0-Windows-x64.exe**，也可下载含说明与许可证的 ZIP。
+
+          - 请用新版房主程序重新导出朋友版。只将朋友版私发给信任的朋友，文件含网络密码。
+          - 朋友点击「加入游戏」后，默认尝试切英文输入。饥荒和方舟尝试打开控制台、粘贴连接命令并回车，方舟请先启用控制台。星露谷尝试打开局域网入口并提交 IP。泰拉瑞亚优先使用 Steam 直连参数，仍需手动选角色。
+          - 请保持游戏主菜单在前台，不要更改剪贴板或打开浮层。菜单识别、输入法切换和按键模拟可能失败或误操作，必要时取消「自动切英文并入服」。其他游戏只提供组网和地址复制。
+          - 保留 v0.5.1 的文件占用修复，已保存的自定义设置可以沿用。
+
+          程序未签名。创建虚拟网卡需要 Windows 管理员权限。游戏菜单自动操作尚未完成双机实测，可关闭。
+          '@
+          gh release create v0.6.0 LocalPlay-0.6.0-Windows-x64.exe LocalPlay-0.6.0-Windows-x64.zip LocalPlay-0.6.0-source.zip SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --target $env:SOURCE_REV --title "LocalPlay v0.6.0" --notes $notes
+          if ($LASTEXITCODE) { throw 'Release creation failed' }
+          gh release view v0.6.0 --repo $env:GITHUB_REPOSITORY --json url,assets,isDraft
