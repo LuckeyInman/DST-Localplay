@@ -58,7 +58,7 @@ struct Room {
     node: String,
     id: String,
     key: String,
-    fixed: Option<Fixed>,
+    fixed: Fixed,
 }
 fn store_node(file: &std::path::Path, node: &str) -> std::io::Result<()> {
     if !valid_node(node) {
@@ -98,34 +98,25 @@ fn valid_node(s: &str) -> bool {
 }
 impl Room {
     fn parse(s: &str) -> Option<Self> {
-        if s.trim().starts_with("LP2|") {
-            return Self::parse_custom(s.trim());
-        }
-        let f: Vec<_> = s.trim().split('|').collect();
-        if f.len() != 6
-            || f[0] != "LP1"
-            || !valid_node(f[3])
-            || f[4].len() != 16
-            || f[5].len() != 32
-            || ![f[4], f[5]]
-                .iter()
-                .all(|s| s.bytes().all(|x| x.is_ascii_hexdigit()))
-        {
-            return None;
-        }
-        let game = f[1].parse::<usize>().ok()?;
-        let port = f[2].parse::<u16>().ok()?;
-        if game >= GAMES.len() || (game != 4 && port == 0) || (game == 1 && port != 24642) {
-            return None;
-        }
-        Some(Self {
+        Self::parse_custom(s.trim())
+    }
+    fn quick(
+        game: usize,
+        port: u16,
+        node: &str,
+        seed: u128,
+        secret: u128,
+    ) -> Result<Self, &'static str> {
+        let home = format!("10.{}.{}.1", 32 + (seed >> 8) % 192, seed % 256);
+        Self::custom(
             game,
             port,
-            node: f[3].into(),
-            id: f[4].into(),
-            key: f[5].into(),
-            fixed: None,
-        })
+            node,
+            &format!("lp-{seed:032x}"),
+            &format!("{secret:032x}"),
+            &home,
+            "",
+        )
     }
     fn steam(&self, host: bool) -> Option<String> {
         let id = GAMES[self.game].2;
@@ -141,41 +132,27 @@ impl Room {
         }
         Some(format!("steam://rungameid/{id}"))
     }
-    fn code(&self) -> String {
-        if let Some(f) = &self.fixed {
-            return format!(
-                "LP2|{}|{}|{}|{}|{}|{}|{}",
-                self.game,
-                self.port,
-                self.node,
-                hex(self.id.as_bytes()),
-                hex(self.key.as_bytes()),
-                f.home,
-                f.guest.map(|x| x.to_string()).unwrap_or_default()
-            );
-        }
+    fn serialize(&self) -> String {
+        let f = &self.fixed;
         format!(
-            "LP1|{}|{}|{}|{}|{}",
-            self.game, self.port, self.node, self.id, self.key
+            "LP2|{}|{}|{}|{}|{}|{}|{}",
+            self.game,
+            self.port,
+            self.node,
+            hex(self.id.as_bytes()),
+            hex(self.key.as_bytes()),
+            f.home,
+            f.guest.map(|ip| ip.to_string()).unwrap_or_default()
         )
     }
     fn ip(&self, slot: u16) -> String {
-        if let Some(f) = &self.fixed {
-            let mut ip = f.home.octets();
-            ip[3] = match slot {
-                0 => 0,
-                1 => ip[3],
-                _ => (slot - 1) as u8,
-            };
-            return std::net::Ipv4Addr::from(ip).to_string();
-        }
-        let num = u16::from_str_radix(&self.id[..4], 16).unwrap();
-        format!(
-            "10.{}.{}.{}",
-            32 + (num >> 8) % 192,
-            ((num & 15) << 4) + (slot >> 8),
-            slot & 255
-        )
+        let mut ip = self.fixed.home.octets();
+        ip[3] = match slot {
+            0 => 0,
+            1 => ip[3],
+            _ => (slot - 1) as u8,
+        };
+        std::net::Ipv4Addr::from(ip).to_string()
     }
     fn paste(&self) -> String {
         let ip = self.ip(1);
@@ -205,15 +182,12 @@ impl Room {
 mod tests {
     use super::*;
     fn sample() -> Room {
-        Room::parse(
-            "LP1|0|10999|example.com:11010|0000000000000000|12345678123456781234567812345678",
-        )
-        .unwrap()
+        Room::quick(0, 10999, "example.com:11010", 0, 123).unwrap()
     }
     #[test]
-    fn invite() {
+    fn quick_package() {
         let r = sample();
-        assert_eq!(Room::parse(&r.code()), Some(r));
+        assert_eq!(Room::parse(&r.serialize()), Some(r));
     }
     #[test]
     fn reject() {
@@ -229,8 +203,8 @@ mod tests {
         ] {
             assert!(!valid_node(bad))
         }
-        for bad in ["LP1|8|1", "LP1|0|0", "LP1|1|1"] {
-            assert!(Room::parse(&sample().code().replace("LP1|0|10999", bad)).is_none())
+        for bad in ["LP2|8|1", "LP2|0|0", "LP2|1|1"] {
+            assert!(Room::parse(&sample().serialize().replace("LP2|0|10999", bad)).is_none())
         }
     }
     #[test]
@@ -277,7 +251,7 @@ mod tests {
         ] {
             let mut r = sample();
             r.node = addr.into();
-            assert_eq!(Room::parse(&r.code()), Some(r));
+            assert_eq!(Room::parse(&r.serialize()), Some(r));
         }
         assert_eq!(endpoint("host:123"), "tcp://host:123");
         assert_eq!(endpoint("udp://host:123"), "udp://host:123");
@@ -307,10 +281,10 @@ mod tests {
     #[test]
     fn peers() {
         let r = sample();
-        let s = "| 10.32.0.1/20 | Host |\n| 10.32.12.121/20 | Guest |";
+        let s = "| 10.32.0.1/24 | Host |\n| 10.32.0.121/24 | Guest |";
         assert!(r.peer(s, 1));
         assert!(r.peer(s, 3210));
-        assert!(!r.peer("| 10.32.0.11/20 | Guest |", 11));
-        assert!(!r.peer("| 10.32.0.1/20 | Local |", 1))
+        assert!(!r.peer("| 10.32.0.11/24 | Guest |", 11));
+        assert!(!r.peer("| 10.32.0.1/24 | Local |", 1))
     }
 }

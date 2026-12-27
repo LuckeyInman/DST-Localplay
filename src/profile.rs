@@ -75,7 +75,7 @@ impl Room {
             node: node.into(),
             id: id.into(),
             key: key.into(),
-            fixed: Some(Fixed { home, guest }),
+            fixed: Fixed { home, guest },
         })
     }
     pub fn parse_custom(s: &str) -> Option<Self> {
@@ -100,43 +100,30 @@ impl Room {
         .ok()
     }
     pub fn network(&self) -> String {
-        if self.fixed.is_some() {
-            self.id.clone()
-        } else {
-            format!("lp-{}", self.id)
-        }
+        self.id.clone()
     }
     pub fn prefix(&self) -> u32 {
-        if self.fixed.is_some() {
-            24
-        } else {
-            20
-        }
+        24
     }
     pub fn guest_slot(&self, random: u128) -> u16 {
-        if let Some(f) = &self.fixed {
-            let n = 1 + (random % 253) as u8;
-            let last = f.guest.map(|a| a.octets()[3]).unwrap_or_else(|| {
-                if n >= f.home.octets()[3] {
-                    n + 1
-                } else {
-                    n
-                }
-            });
-            return 1 + last as u16;
-        }
-        2 + (random % 4093) as u16
+        let n = 1 + (random % 253) as u8;
+        let last = self.fixed.guest.map(|a| a.octets()[3]).unwrap_or_else(|| {
+            if n >= self.fixed.home.octets()[3] {
+                n + 1
+            } else {
+                n
+            }
+        });
+        1 + last as u16
     }
     pub fn valid_slot(&self, slot: u16) -> bool {
-        if slot == 1 {
-            return true;
-        }
-        if let Some(f) = &self.fixed {
-            return (2..=255).contains(&slot)
+        slot == 1
+            || ((2..=255).contains(&slot)
                 && self.ip(slot) != self.ip(1)
-                && f.guest.map_or(true, |a| self.ip(slot) == a.to_string());
-        }
-        (2..4095).contains(&slot)
+                && self
+                    .fixed
+                    .guest
+                    .map_or(true, |a| self.ip(slot) == a.to_string()))
     }
 }
 // The portable file is a credential. Only the local saved profile uses DPAPI.
@@ -145,8 +132,8 @@ pub(crate) fn write_pack<W: Write + Seek>(target: W, exe: &[u8], room: &Room) ->
     let opts = FileOptions::default().compression_method(zip::CompressionMethod::Stored);
     for (name,content) in [
         ("LocalPlay-Join.exe",exe),
-        ("room.lp",room.code().as_bytes()),
-        ("使用说明.txt","\u{feff}先完整解压，双击 LocalPlay-Join.exe，允许 Windows 网卡权限。不要单独移动程序或删除 room.lp。请保持窗口开启。仅使用可信房主的包，请勿转发，配置含网络密码。\r\n程序会使用 Windows OCR 识别前台游戏菜单，可以点击停止脚本。游戏中仍可能需要粘贴地址或命令。\r\nEasyTier 2.7.2 (LGPL v3) 对应源代码 https://github.com/EasyTier/EasyTier/archive/refs/tags/v2.7.2.tar.gz\r\n".as_bytes()),
+        ("room.lp",room.serialize().as_bytes()),
+        ("使用说明.txt","\u{feff}先完整解压，双击 LocalPlay-Join.exe，允许 Windows 网卡权限。不要单独移动程序或删除 room.lp。请保持窗口开启。仅使用可信房主的包，请勿转发，配置含网络密码。\r\n程序会使用 Windows OCR 识别前台游戏菜单，可以点击停止辅助。游戏中仍可能需要粘贴地址或命令。\r\nEasyTier 2.7.2 (LGPL v3) 对应源代码 https://github.com/EasyTier/EasyTier/archive/refs/tags/v2.7.2.tar.gz\r\n".as_bytes()),
         ("licenses/EasyTier-LGPL.txt",include_bytes!("../licenses/EasyTier-LGPL.txt")),
         ("licenses/GPL-3.txt",include_bytes!("../licenses/GPL-3.txt")),
         ("licenses/Wintun.txt",include_bytes!("../licenses/Wintun.txt")),
@@ -180,7 +167,7 @@ mod tests {
         assert_eq!(r.ip(0), "10.42.1.0");
         assert!(r.valid_slot(2));
         assert!(!r.valid_slot(3));
-        assert_eq!(Room::parse(&r.code()), Some(r));
+        assert_eq!(Room::parse(&r.serialize()), Some(r));
     }
     #[test]
     fn invalid() {
